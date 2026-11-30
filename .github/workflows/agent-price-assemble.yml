@@ -1,0 +1,74 @@
+name: Assemble scoped Company price fix
+on:
+  push:
+    branches: [agent/fix-company-saved-line-price-integrity]
+    paths: [.agent-price-assemble.py]
+permissions:
+  contents: write
+concurrency:
+  group: agent-company-price-assembly
+  cancel-in-progress: false
+jobs:
+  assemble:
+    if: github.repository == 'binhnxwjfjxm/NPP-Platform' && github.ref == 'refs/heads/agent/fix-company-saved-line-price-integrity'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Assemble source and check standalone regression
+        run: |
+          set -eu
+          python3 .agent-price-assemble.py
+          node --check npp-core/api/src/services/sales-order.js
+          node --check npp-core/api/src/db/repositories/sales-order-commercial.js
+          node --check npp-core/api/test/manual-sales-order-edit-postgres.test.js
+          node --test npp-core/api/test/sales-order-saved-price.test.js
+          git diff --check
+          git diff --stat
+      - name: Store reviewed-scope Git objects without updating any branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, urllib.request
+          from pathlib import Path
+          repo = os.environ['GITHUB_REPOSITORY']
+          head = os.environ['GITHUB_SHA']
+          assert repo == 'binhnxwjfjxm/NPP-Platform'
+          assert os.environ['GITHUB_REF'] == 'refs/heads/agent/fix-company-saved-line-price-integrity'
+          def api(path, data=None):
+              request = urllib.request.Request('https://api.github.com/repos/'+repo+'/'+path,
+                  data=None if data is None else json.dumps(data).encode(),
+                  headers={'Authorization': 'Bearer '+os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'},
+                  method='GET' if data is None else 'POST')
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return json.load(response)
+          allowed = {
+              'npp-core/api/src/services/sales-order-saved-price.js',
+              'npp-core/api/src/services/sales-order.js',
+              'npp-core/api/src/db/repositories/sales-order-commercial.js',
+              'npp-core/api/test/manual-delivery-quick-edit-contract.test.js',
+              'npp-core/api/test/manual-sales-order-edit-postgres.test.js',
+              'npp-core/web/app/sales/sales-orders/SalesOrderCommercialForm.tsx',
+              'npp-core/web/lib/sales-order-types.ts',
+              'npp-core/web/test/manual-delivery-lot2.test.mjs',
+              'npp-core/web/e2e/sales-orders-price-recovery.spec.ts',
+              '.agent-price-assemble.py', '.agent-price-postgres.txt', '.agent-price-browser.txt',
+              '.github/workflows/agent-price-assemble.yml',
+          }
+          changed = subprocess.check_output(['git','diff','--name-only','HEAD'],text=True).splitlines()
+          assert changed and set(changed) <= allowed
+          entries = []
+          for name in changed:
+              p = Path(name)
+              sha = api('git/blobs', {'content':p.read_text(), 'encoding':'utf-8'})['sha'] if p.exists() else None
+              entries.append({'path':name,'mode':'100644','type':'blob','sha':sha})
+          tree = api('git/trees', {'base_tree':api('git/commits/'+head)['tree']['sha'], 'tree':entries})['sha']
+          commit = api('git/commits', {'message':'fix(company): preserve saved line prices through save and confirmation; add full regressions', 'tree':tree, 'parents':[head]})['sha']
+          print('ASSEMBLED_COMMIT='+commit)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as output:
+              output.write('Assembled commit (no branch updated): `'+commit+'`\n')
+          PY

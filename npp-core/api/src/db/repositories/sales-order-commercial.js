@@ -1,3 +1,5 @@
+import { savedPriceTrace } from '../../services/sales-order-saved-price.js';
+
 function rows(result) {
   return Array.isArray(result?.rows) ? result.rows : [];
 }
@@ -157,10 +159,10 @@ export async function applyCommercialSnapshot(client, {
 
   if (!Array.isArray(lines) || lines.length === 0) return true;
   const lineSnapshots = lines.map((line) => {
-    const source = line.manualOverride
+    const source = line.savedSnapshot ? line.priceSource : line.manualOverride
       ? 'MANUAL_OVERRIDE'
       : (line.priceSource === 'HISTORY_REFERENCE' ? 'HISTORY_REFERENCE' : 'PRICE_ENGINE');
-    const trace = [
+    const trace = line.savedSnapshot?.trace ?? [
       {
         kind: 'RESOLUTION',
         resolutionFingerprint: line.fingerprint,
@@ -176,7 +178,7 @@ export async function applyCommercialSnapshot(client, {
           }]
         : []),
     ];
-    const ids = provenance(line.systemTrace);
+    const ids = line.savedSnapshot ?? provenance(line.systemTrace);
     return {
       line_number: line.lineNumber,
       base_unit_price: line.baseUnitPriceMinor,
@@ -246,7 +248,8 @@ export async function getDraftCommercialSnapshot(client, {
   const version = rows(versionResult)[0];
   if (!version) return null;
   const lineResult = await client.query(
-    `SELECT line.line_number,
+    `SELECT line.id,
+            line.line_number,
             line.variant_id,
             line.unit_id,
             line.ordered_quantity,
@@ -254,6 +257,8 @@ export async function getDraftCommercialSnapshot(client, {
             trim_scale(line.system_unit_price)::text AS system_unit_price,
             line.unit_price,
             line.price_source,
+            line.price_list_id,
+            line.price_rule_id,
             line.manual_override_reason,
             line.pricing_trace_snapshot
        FROM sales.sales_order_version_lines AS line
@@ -288,7 +293,7 @@ export async function copyCommercialSnapshotToDraft(client, {
         AND target.version_number = $4
         AND target.version_status = 'draft'
         AND source.installation_id = target.installation_id
-        AND source.sales_order_id = target.sales_order_id
+        AND source.sales_order_id = $2
         AND source.version_number = $3`,
     [installationId, salesOrderId, fromVersionNumber, toVersionNumber],
   );
@@ -325,7 +330,31 @@ export async function copyCommercialSnapshotToDraft(client, {
         AND source.line_number = target.line_number`,
     [installationId, salesOrderId, fromVersionNumber, toVersionNumber],
   );
-  return lines.rowCount > 0;
+  if (lines.rowCount === 0) return false;
+
+  // A fresh amendment is an exact server-side copy, not a request for new prices.
+  // Mark the copied facts so confirmation cannot substitute a split SKU's history.
+  const snapshot = await getDraftCommercialSnapshot(client, {
+    installationId, salesOrderId, versionNumber: toVersionNumber,
+  });
+  if (!snapshot || snapshot.lines.length !== lines.rowCount) return false;
+  const traces = snapshot.lines.map((line) => ({
+    id: line.id,
+    trace: savedPriceTrace(snapshot.version, line, {
+      sourceVersionNumber: String(fromVersionNumber), sourceLineNumber: Number(line.line_number),
+    }),
+  }));
+  if (traces.some((line) => line.trace === null)) return false;
+  const marked = await client.query(
+    `UPDATE sales.sales_order_version_lines AS target
+        SET pricing_trace_snapshot = saved.trace
+       FROM jsonb_to_recordset($3::jsonb) AS saved(id uuid, trace jsonb)
+      WHERE target.installation_id = $1
+        AND target.sales_order_version_id = $2
+        AND target.id = saved.id`,
+    [installationId, snapshot.version.id, JSON.stringify(traces)],
+  );
+  return marked.rowCount === traces.length;
 }
 
 export async function loadCommercialFacts(client, { installationId, salesOrderId }) {

@@ -1,0 +1,85 @@
+
+test('editing another item preserves split prices through conflict, saved reread and print', async ({ page, request }) => {
+  const warehouse = await createWarehouse(request, suffix());
+  await mockRecoveryApis(page);
+  await page.route('**/api/document-print-templates', (route) => route.fulfill({ status: 200, json: { data: [] } }));
+  const base = manualOrderForRevision(warehouse.id, '10');
+  const first = base.data.versions[0].lines[0];
+  const otherId = '22222222-2222-4222-8222-222222222223';
+  const rows = [
+    { ...first, sku: 'SKU-PAID', itemName: 'Paid split', unitPrice: '350000', systemUnitPrice: '350000', quantity: '1', lineSubtotal: '350000', lineTotal: '350000', taxRate: '0', taxAmount: '0' },
+    { ...first, id: 'dddddddd-dddd-4ddd-8ddd-000000000002', lineNumber: 2, sku: 'SKU-PAID', itemName: 'Free split', priceSource: 'MANUAL_OVERRIDE', unitPrice: '0', systemUnitPrice: '350000', quantity: '1', lineSubtotal: '0', lineTotal: '0', taxRate: '0', taxAmount: '0' },
+    { ...first, id: 'dddddddd-dddd-4ddd-8ddd-000000000003', lineNumber: 3, variantId: otherId, sku: 'SKU-OTHER', itemName: 'Other item', unitPrice: '20000', systemUnitPrice: '20000', quantity: '1', lineSubtotal: '20000', lineTotal: '20000', taxRate: '0', taxAmount: '0' },
+  ];
+  let revision = 10;
+  const savedPayloads: Array<Record<string, unknown>> = [];
+  const quotedVariants: string[] = [];
+  const envelope = () => {
+    const total = rows.reduce((sum, line) => sum + BigInt(line.lineTotal), 0n).toString();
+    return { ...base, data: { ...base.data, revision: String(revision), versions: [{
+      ...base.data.versions[0], revision: String(revision), lines: rows, subtotal: total, total, taxTotal: '0',
+    }] } };
+  };
+  await page.route('**/api/sales-orders?**', (route) => route.fulfill({ status: 200, json: { data: [envelope().data] } }));
+  await page.route(new RegExp(`/api/sales-orders/${ORDER_ID}$`), (route) => route.fulfill({ status: 200, json: envelope() }));
+  await page.route('**/api/sales-orders/price-preview', async (route) => {
+    const body = route.request().postDataJSON();
+    quotedVariants.push(body.variantId);
+    const value = body.variantId === otherId ? '20000' : '0';
+    await route.fulfill({ status: 200, json: { data: {
+      variantId: body.variantId, quantity: body.quantity, baseUnitPriceMinor: value,
+      systemUnitPriceMinor: value, finalUnitPriceMinor: value,
+      resolutionFingerprint: `split-${body.variantId}`, steps: [],
+    } } });
+  });
+  await page.route(new RegExp(`/api/sales-orders/${ORDER_ID}/manual-edit$`), async (route) => {
+    const body = route.request().postDataJSON();
+    savedPayloads.push(body);
+    if (savedPayloads.length === 1) {
+      await route.fulfill({ status: 409, json: { error: { code: 'SALES_PRICE_CHANGED', message: 'Review changed item', retryable: false, details: { line: 3 } } } });
+      return;
+    }
+    // Persist the submitted values by source identity, not fixed fixture rows.
+    for (const input of body.lines as Array<Record<string, unknown>>) {
+      const row = rows.find((item) => item.id === input.sourceLineId);
+      expect(row).toBeTruthy();
+      if (!row) throw new Error('Unknown source line');
+      row.quantity = String(input.quantity);
+      row.unitPrice = String(input.manualUnitPriceMinor ?? input.expectedSystemUnitPriceMinor ?? row.unitPrice);
+      row.lineSubtotal = (BigInt(row.quantity) * BigInt(row.unitPrice)).toString();
+      row.lineTotal = row.lineSubtotal;
+    }
+    revision += 1;
+    await route.fulfill({ status: 200, json: envelope() });
+  });
+  const open = async () => {
+    await page.goto('/sales/sales-orders');
+    await page.getByRole('button', { name: /Khách kiểm tra xung đột/ }).click();
+    await page.getByRole('button', { name: 'Sửa đơn', exact: true }).click();
+    return page.getByRole('dialog', { name: 'Biểu mẫu đơn bán hàng' });
+  };
+  const dialog = await open();
+  await dialog.getByLabel('Số lượng SKU-OTHER', { exact: true }).fill('2');
+  await expect.poll(() => quotedVariants.length).toBe(1);
+  await expect(dialog.getByText('Đang tính…')).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Lưu thay đổi', exact: true }).click();
+  await expect.poll(() => savedPayloads.length).toBe(1);
+  await expect.poll(() => quotedVariants.length).toBe(2);
+  await expect(dialog.getByText('Đang tính…')).toHaveCount(0);
+  const prices = dialog.getByLabel('Đơn giá SKU-PAID', { exact: true });
+  await expect(prices.nth(0)).toHaveValue('0');
+  await expect(prices.nth(1)).toHaveValue('350.000');
+  expect(quotedVariants.every((id) => id === otherId)).toBe(true);
+  await dialog.getByRole('button', { name: 'Lưu thay đổi', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(savedPayloads[1].priceChangeAcknowledged).toBeUndefined();
+  const sheet = page.getByTestId('sales-order-print-sheet');
+  await expect(sheet).toHaveAttribute('data-print-template-ready', 'true');
+  await expect(sheet.locator('tbody tr').nth(0)).toContainText('350.000');
+  await expect(sheet.locator('tbody tr').nth(1).locator('td').last()).toHaveText('0');
+  await expect(sheet).toContainText('390.000');
+  const reopened = await open();
+  await expect(reopened.getByLabel('Đơn giá SKU-PAID', { exact: true }).nth(0)).toHaveValue('0');
+  await expect(reopened.getByLabel('Đơn giá SKU-PAID', { exact: true }).nth(1)).toHaveValue('350.000');
+  await expect(reopened.getByLabel('Số lượng SKU-OTHER', { exact: true })).toHaveValue('2');
+});
