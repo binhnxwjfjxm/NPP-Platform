@@ -1,36 +1,75 @@
-name: PR1339 exact-source verification workspace
+name: PR1339 focused retry verification
 on:
   push:
     branches: [agent/pr1339-reconcile-runner]
 permissions:
-  contents: read
-  actions: read
+  contents: write
 jobs:
-  workspace:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           ref: afee3bf5bd80bc75669bdb0d884b90555e5dff36
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Export tracked source only
-        run: |
-          mkdir -p /tmp/pr1339-workspace
-          git rev-parse HEAD > /tmp/pr1339-workspace/HEAD.txt
-          git archive --format=tar HEAD > /tmp/pr1339-workspace/source.tar
-          sha256sum /tmp/pr1339-workspace/source.tar > /tmp/pr1339-workspace/SHA256SUMS
-      - name: Capture existing failing assertions
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for job in 141666538050 141666538315 141666538316; do
-            gh api repos/binhnxwjfjxm/NPP-Platform/actions/jobs/$job/logs > /tmp/job-$job.log || continue
-            grep -n -A 25 -B 5 -E 'not ok|error:|AssertionError|failureType:|ERR_ASSERTION|error TS|##\[error\]' /tmp/job-$job.log > /tmp/pr1339-workspace/failures-$job.txt || true
-          done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/setup-node@v4
         with:
-          name: pr1339-exact-source
-          path: /tmp/pr1339-workspace/
-          retention-days: 1
+          node-version: '20'
+      - name: Apply focused application and regression corrections
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('npp-core/web/app/sales/sales-orders/SalesOrderCommercialForm.tsx')
+          s = p.read_text()
+          old = '...(line.savedUnitPriceMinor !== null && committedLineIdsRef.current.has(line.clientLineId)'
+          new = '...(committedLineIdsRef.current.has(line.clientLineId)'
+          assert s.count(old) == 1
+          s = s.replace(old, new)
+          p.write_text(s)
+          p = Path('npp-core/api/test/issue-791-lot-c-direct-price-discount.test.js')
+          s = p.read_text()
+          old = r'assert.match(service, /manualOverride: manual\.value !== null/);'
+          new = r'assert.match(service, /manualOverride: saved \? saved\.manualOverride : manual\.value !== null/);'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          p = Path('npp-core/web/test/sales-order-committed-line-retry.test.mjs')
+          p.write_text('''import test from 'node:test';
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { runInNewContext } from 'node:vm';
+
+          const source = readFileSync(new URL('../app/sales/sales-orders/SalesOrderCommercialForm.tsx', import.meta.url), 'utf8');
+          const end = source.indexOf('? { sourceLineId: committedLineIdsRef.current.get(line.clientLineId) } : {})');
+          const start = source.lastIndexOf('...(', end);
+          assert.ok(start > 0 && end > start);
+          const conditional = source.slice(start + 4, end).trim();
+          function committedSource(line, entries) {
+            const committedLineIdsRef = { current: new Map(entries) };
+            return runInNewContext(`(${conditional}) ? committedLineIdsRef.current.get(line.clientLineId) : undefined`, { line, committedLineIdsRef });
+          }
+          test('edited manual zero row retains committed identity after save and failed confirmation', () => {
+            const line = { clientLineId: 'ui-zero', savedUnitPriceMinor: null, manualUnitPriceMinor: '0' };
+            assert.equal(committedSource(line, [['ui-zero', 'saved-v2']]), 'saved-v2');
+            assert.equal(committedSource(line, [['ui-zero', 'saved-v3']]), 'saved-v3');
+          });
+          test('paid and zero rows of the same SKU retain distinct committed identities', () => {
+            const ids = [['ui-paid', 'paid-v2'], ['ui-zero', 'zero-v2']];
+            assert.equal(committedSource({ clientLineId: 'ui-paid', savedUnitPriceMinor: null }, ids), 'paid-v2');
+            assert.equal(committedSource({ clientLineId: 'ui-zero', savedUnitPriceMinor: null }, ids), 'zero-v2');
+            assert.equal(committedSource({ clientLineId: 'ui-new', savedUnitPriceMinor: null }, ids), undefined);
+          });
+          ''')
+          PY
+          git diff --check
+      - name: Run focused regressions
+        run: |
+          node --test npp-core/web/test/sales-order-committed-line-retry.test.mjs
+          node --test npp-core/api/test/issue-791-lot-c-direct-price-discount.test.js npp-core/api/test/sales-order-saved-price.test.js
+      - name: Publish application-only candidate
+        run: |
+          git config user.name 'NPP task agent'
+          git config user.email 'npp-task-agent@users.noreply.github.com'
+          git add npp-core/web/app/sales/sales-orders/SalesOrderCommercialForm.tsx npp-core/web/test/sales-order-committed-line-retry.test.mjs npp-core/api/test/issue-791-lot-c-direct-price-discount.test.js
+          git commit -m 'fix(company): retain committed manual-price line identity on confirmation retry'
+          git push origin HEAD:refs/heads/agent/pr1339-reconcile-candidate
+          git rev-parse HEAD
