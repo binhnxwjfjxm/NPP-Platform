@@ -720,3 +720,104 @@ test('saved split-line prices survive real LAST_PURCHASE save, confirm and rerea
     await closePool();
   }
 });
+
+test('manual confirmed order saves an intentional new unit price despite a changed historical quote', async () => {
+  const config = testConfig();
+  const pool = getPool(config);
+  let client;
+  try {
+    const fixture = await seedFixture(pool, config.installationId);
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const context = {
+      ...requestContext(config.installationId, fixture.warehouseId, 'manual-price.' + randomUUID()),
+      permissions: ['core.sales-order.price.override'],
+    };
+    const initial = payload(fixture, [
+      { variantId: fixture.firstVariantId, quantity: '1' },
+      { variantId: fixture.secondVariantId, quantity: '1' },
+    ]);
+    const created = await createSalesOrder(client, { requestContext: context, payload: initial });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const confirmed = await confirmSalesOrder(client, {
+      requestContext: context, id: created.salesOrder.id, versionNumber: 1,
+      idempotencyKey: 'manual-price.confirm.' + randomUUID(),
+    });
+    assert.equal(confirmed.ok, true, JSON.stringify(confirmed));
+    const current = (order) => order.versions.find((v) => String(v.versionNumber) === String(order.currentVersionNumber));
+    const original = current(confirmed.salesOrder);
+    const bySku = new Map(original.lines.map((line) => [line.variantId, line]));
+    const paid = bySku.get(fixture.firstVariantId);
+    const untouched = bySku.get(fixture.secondVariantId);
+    assert.ok(paid && untouched);
+    assert.equal(Number(paid.unitPrice), 10000);
+    assert.equal(Number(untouched.unitPrice), 20000);
+    const oldFingerprint = paid.pricingTrace.find((step) => step.kind === 'RESOLUTION')?.resolutionFingerprint;
+    assert.ok(oldFingerprint);
+    await client.query(
+      'UPDATE shared.price_list_items SET amount_minor = 12000, updated_at = now() WHERE installation_id = $1 AND variant_id = $2',
+      [config.installationId, fixture.firstVariantId],
+    );
+    const makeEdit = () => {
+      const edit = payload(fixture, [
+        { variantId: fixture.firstVariantId, quantity: '1' },
+        { variantId: fixture.secondVariantId, quantity: '1' },
+      ]);
+      edit.expectedOrderRevision = confirmed.salesOrder.revision;
+      edit.lines[0].sourceLineId = paid.id;
+      edit.lines[0].manualUnitPriceMinor = '15000';
+      edit.lines[0].expectedSystemUnitPriceMinor = '10000';
+      edit.lines[0].expectedPricingFingerprint = oldFingerprint;
+      edit.lines[1].sourceLineId = untouched.id;
+      edit.lines[1].expectedSystemUnitPriceMinor = '20000';
+      return edit;
+    };
+    await client.query('SAVEPOINT forbidden_price');
+    const forbidden = await quickEditManualSalesOrder(client, {
+      requestContext: { ...context, permissions: [] }, id: created.salesOrder.id,
+      payload: makeEdit(), idempotencyKey: 'manual-price.forbidden.' + randomUUID(),
+    });
+    assert.equal(forbidden.code, 'PRICE_OVERRIDE_FORBIDDEN');
+    await client.query('ROLLBACK TO SAVEPOINT forbidden_price');
+    await client.query('RELEASE SAVEPOINT forbidden_price');
+
+    await client.query('SAVEPOINT stale_auto');
+    const staleAuto = makeEdit();
+    delete staleAuto.lines[0].manualUnitPriceMinor;
+    delete staleAuto.lines[0].sourceLineId;
+    const rejected = await quickEditManualSalesOrder(client, {
+      requestContext: context, id: created.salesOrder.id, payload: staleAuto,
+      idempotencyKey: 'manual-price.stale.' + randomUUID(),
+    });
+    assert.equal(rejected.code, 'SALES_PRICE_CHANGED', JSON.stringify(rejected));
+    await client.query('ROLLBACK TO SAVEPOINT stale_auto');
+    await client.query('RELEASE SAVEPOINT stale_auto');
+
+    const saved = await quickEditManualSalesOrder(client, {
+      requestContext: context, id: created.salesOrder.id, payload: makeEdit(),
+      idempotencyKey: 'manual-price.edit.' + randomUUID(),
+    });
+    assert.equal(saved.ok, true, JSON.stringify(saved));
+    const reread = await getSalesOrder(client, { requestContext: context, id: created.salesOrder.id });
+    assert.equal(reread.ok, true, JSON.stringify(reread));
+    const next = current(reread.salesOrder);
+    const byVariant = new Map(next.lines.map((line) => [line.variantId, line]));
+    assert.equal(Number(byVariant.get(fixture.firstVariantId)?.unitPrice), 15000);
+    assert.equal(Number(byVariant.get(fixture.firstVariantId)?.systemUnitPrice), 12000);
+    assert.equal(byVariant.get(fixture.firstVariantId)?.priceSource, 'MANUAL_OVERRIDE');
+    assert.equal(Number(byVariant.get(fixture.secondVariantId)?.unitPrice), 20000);
+    assert.notEqual(byVariant.get(fixture.secondVariantId)?.priceSource, 'MANUAL_OVERRIDE');
+    assert.equal(Number(next.total), 35000);
+    const persisted = await client.query(
+      'SELECT version.version_number, trim_scale(line.unit_price)::text AS price FROM sales.sales_order_version_lines line JOIN sales.sales_order_versions version ON version.id = line.sales_order_version_id WHERE line.installation_id = $1 AND version.sales_order_id = $2 AND line.variant_id = $3 ORDER BY version.version_number',
+      [config.installationId, created.salesOrder.id, fixture.firstVariantId],
+    );
+    assert.deepEqual(persisted.rows.map((row) => row.price), ['10000', '15000']);
+  } finally {
+    if (client) {
+      await client.query('ROLLBACK');
+      client.release();
+    }
+    await closePool();
+  }
+});
