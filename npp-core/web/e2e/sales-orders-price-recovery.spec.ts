@@ -527,7 +527,7 @@ test('reopens and saves persisted prices without inventing missing system snapsh
   expect(byId.get(secondId)?.manualUnitPriceMinor).toBe('0');
   expect(byId.get(secondId)?.expectedSystemUnitPriceMinor).toBeUndefined();
   expect(byId.get(thirdId)?.manualUnitPriceMinor).toBe('7300');
-  expect(byId.get(thirdId)?.expectedSystemUnitPriceMinor).toBe('9000');
+  expect(byId.get(thirdId)?.expectedSystemUnitPriceMinor).toBeUndefined();
   await openAndCheck();
 });
 
@@ -614,4 +614,67 @@ test('editing another item preserves split prices through conflict, saved reread
   await expect(reopened.getByLabel('Đơn giá SKU-PAID', { exact: true }).nth(0)).toHaveValue('0');
   await expect(reopened.getByLabel('Đơn giá SKU-PAID', { exact: true }).nth(1)).toHaveValue('350.000');
   await expect(reopened.getByLabel('Số lượng SKU-OTHER', { exact: true })).toHaveValue('2');
+});
+
+test('editing confirmed manual-order price saves the new amount and preserves a separate zero line', async ({ page, request }) => {
+  const warehouse = await createWarehouse(request, suffix());
+  await mockRecoveryApis(page);
+  const base = manualOrderForRevision(warehouse.id, '10');
+  const first = base.data.versions[0].lines[0];
+  const zeroId = 'dddddddd-dddd-4ddd-8ddd-000000000002';
+  const rows = [
+    { ...first, sku: 'SKU-ZION', itemName: '3Q ZION TRẮNG', unitPrice: '250000',
+      systemUnitPrice: '250000', quantity: '1', lineSubtotal: '250000', lineTotal: '250000',
+      taxRate: '0', taxAmount: '0', pricingTrace: [{ kind: 'RESOLUTION', resolutionFingerprint: 'old-250000' }] },
+    { ...first, id: zeroId, lineNumber: 2, sku: 'SKU-ZION', itemName: 'Tặng kèm',
+      priceSource: 'MANUAL_OVERRIDE', unitPrice: '0', systemUnitPrice: '250000',
+      quantity: '1', lineSubtotal: '0', lineTotal: '0', taxRate: '0', taxAmount: '0' },
+  ];
+  let revision = '10';
+  const envelope = () => ({ ...base, data: { ...base.data, revision, versions: [{
+    ...base.data.versions[0], revision, lines: rows,
+    subtotal: rows.reduce((sum, row) => sum + BigInt(row.lineSubtotal), 0n).toString(),
+    total: rows.reduce((sum, row) => sum + BigInt(row.lineTotal), 0n).toString(), taxTotal: '0',
+  }] } });
+  const captured: Array<Record<string, unknown>> = [];
+  await page.route('**/api/sales-orders?**', (route) => route.fulfill({ status: 200, json: { data: [envelope().data] } }));
+  await page.route(new RegExp('/api/sales-orders/' + ORDER_ID + '$'), (route) => route.fulfill({ status: 200, json: envelope() }));
+  await page.route(new RegExp('/api/sales-orders/' + ORDER_ID + '/manual-edit$'), async (route) => {
+    const body = route.request().postDataJSON();
+    captured.push(body);
+    const input = body.lines as Array<Record<string, unknown>>;
+    const paid = input.find((line) => line.sourceLineId === first.id);
+    const free = input.find((line) => line.sourceLineId === zeroId);
+    expect(paid?.manualUnitPriceMinor).toBe('255000');
+    expect(paid?.expectedSystemUnitPriceMinor).toBeUndefined();
+    expect(paid?.expectedPricingFingerprint).toBeUndefined();
+    expect(free?.manualUnitPriceMinor).toBe('0');
+    expect(free?.sourceLineId).toBe(zeroId);
+    rows[0].unitPrice = String(paid?.manualUnitPriceMinor);
+    rows[0].priceSource = 'MANUAL_OVERRIDE';
+    rows[0].lineSubtotal = rows[0].unitPrice;
+    rows[0].lineTotal = rows[0].unitPrice;
+    revision = '11';
+    await route.fulfill({ status: 200, json: envelope() });
+  });
+  const open = async () => {
+    await page.goto('/sales/sales-orders');
+    await page.getByRole('button', { name: /Khách kiểm tra xung đột/ }).click();
+    await page.getByRole('button', { name: 'Sửa đơn', exact: true }).click();
+    return page.getByRole('dialog', { name: 'Biểu mẫu đơn bán hàng' });
+  };
+  const dialog = await open();
+  const prices = dialog.getByLabel('Đơn giá SKU-ZION', { exact: true });
+  await expect(prices).toHaveCount(2);
+  await expect(prices.nth(1)).toHaveValue('250.000');
+  await prices.nth(1).fill('255000');
+  await dialog.getByRole('button', { name: 'Lưu thay đổi', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(captured).toHaveLength(1);
+  const print = page.getByTestId('sales-order-print-sheet');
+  await expect(print).toContainText('255.000');
+  const reread = await open();
+  const saved = reread.getByLabel('Đơn giá SKU-ZION', { exact: true });
+  await expect(saved.nth(0)).toHaveValue('0');
+  await expect(saved.nth(1)).toHaveValue('255.000');
 });

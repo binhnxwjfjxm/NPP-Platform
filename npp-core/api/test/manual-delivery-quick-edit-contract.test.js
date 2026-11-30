@@ -216,3 +216,12 @@ test('split SKU: manual zero cannot silently turn into system price during manua
     ...payload, lines: [payload.lines[0], { ...payload.lines[1], resetManualPrice: true }],
   }, 2).ok, true, 'only an explicit system-price reset may lift saved zero');
 });
+
+test('explicitly entered manual price is independent of stale automatic previews, while auto rows remain guarded', () => {
+  const { requiresAutomaticPreviewCheck } = salesOrderDeliveryExecutionInternals;
+  assert.equal(requiresAutomaticPreviewCheck('255000', null), false);
+  assert.equal(requiresAutomaticPreviewCheck('0', null), false);
+  assert.equal(requiresAutomaticPreviewCheck(null, { manualOverride: true }), false);
+  assert.equal(requiresAutomaticPreviewCheck(null, { manualOverride: false }), true);
+  assert.equal(requiresAutomaticPreviewCheck(null, null), true);
+});

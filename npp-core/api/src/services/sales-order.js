@@ -369,6 +369,10 @@ function manualOverride(line, requestContext, lineNumber) {
   return { ok: true, value, reason: reason || null };
 }
 
+function requiresAutomaticPreviewCheck(manualPrice, saved) {
+  return manualPrice === null && !saved?.manualOverride;
+}
+
 async function resolveChannel(client, { requestContext, payload }) {
   let id = String(payload?.salesChannelId ?? '').trim();
   if (!id) {
@@ -516,9 +520,12 @@ async function prepareCommercialPayload(client, { requestContext, payload, sourc
 
     const reviewedSystemPrice = saved && !saved.manualOverride
       ? saved.finalUnitPriceMinor : systemUnitPriceMinor;
+    // An explicit manual price is permission-checked above and is independent
+    // of an old automatic quote. Unmodified automatic rows still verify it.
+    const checkAutomaticPreview = requiresAutomaticPreviewCheck(manual.value, saved);
     if (
       input.expectedSystemUnitPriceMinor !== undefined
-      && !saved?.manualOverride
+      && checkAutomaticPreview
       && String(input.expectedSystemUnitPriceMinor) !== reviewedSystemPrice
     ) {
       return failure(
@@ -536,7 +543,7 @@ async function prepareCommercialPayload(client, { requestContext, payload, sourc
     }
     if (
       input.expectedPricingFingerprint
-      && !saved?.manualOverride
+      && checkAutomaticPreview
       && String(input.expectedPricingFingerprint) !== fingerprint
     ) {
       return failure(
@@ -1330,6 +1337,7 @@ export const salesOrderDeliveryExecutionInternals = Object.freeze({
   mergeDetailedOrder,
   manualQuickEditGuard,
   guardManualEditStoredPrices,
+  requiresAutomaticPreviewCheck,
   preserveStoredManualLinePrices,
   pickupQuickEditGuard,
   deliveryExecutionLane,
