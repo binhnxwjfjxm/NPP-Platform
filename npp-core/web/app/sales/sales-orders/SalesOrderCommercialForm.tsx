@@ -333,6 +333,7 @@ function estimateLine(line: LineDraft, discount: bigint): EstimatedLine {
 function pricingLabel(step: SalesPriceStep): string {
   if (step.kind === 'RESOLUTION') return 'Chi tiết hình thành giá';
   if (step.kind === 'BASE') return step.priceListCode ? `Giá nền · ${step.priceListCode}` : 'Giá nền';
+  if (step.kind === 'SAVED_LINE_PRICE') return 'Giá đã lưu';
   if (step.kind === 'HISTORY_REFERENCE') return 'Giá lần mua trước';
   if (step.kind === 'MANUAL_OVERRIDE') return 'Giá điều chỉnh thủ công';
   if (step.kind === 'SKIPPED') {
@@ -605,6 +606,9 @@ export default function SalesOrderCommercialForm(props: Props) {
   const [lineVariantErrors, setLineVariantErrors] = useState<Record<string, string>>({});
   const linesRef = useRef(lines);
   const committedDraftRef = useRef<SalesOrder | null>(null);
+  // A saved draft receives new row IDs. Keep UI identity stable but send the
+  // actual committed IDs on a retry after confirmation failed.
+  const committedLineIdsRef = useRef(new Map<string, string>());
   const [addresses, setAddresses] = useState<CustomerAddress[]>([]);
   const [taxReady, setTaxReady] = useState(Boolean(version?.lines?.length));
   const [skuTerm, setSkuTerm] = useState('');
@@ -623,7 +627,6 @@ export default function SalesOrderCommercialForm(props: Props) {
   const [documentDiscountValue, setDocumentDiscountValue] = useState(version?.documentDiscountValue ?? '0');
   const [documentDiscountReason, setDocumentDiscountReason] = useState(version?.documentDiscountReason ?? '');
   const [pricingMismatch, setPricingMismatch] = useState<string | null>(null);
-  const [priceChangeAcknowledged, setPriceChangeAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -1407,7 +1410,6 @@ export default function SalesOrderCommercialForm(props: Props) {
       ...(props.mode === 'create' ? {} : { expectedRevision: version?.revision }),
       ...(props.mode === 'manual-edit' ? {
         expectedOrderRevision: props.orderRevision,
-        priceChangeAcknowledged,
       } : {}),
       documentDiscountMode,
       documentDiscountValue: documentDiscountMode === 'NONE' ? '0' : documentDiscountValue,
@@ -1420,7 +1422,10 @@ export default function SalesOrderCommercialForm(props: Props) {
         discountMode: line.discountMode,
         discountValue: line.discountValue || '0',
         ...(props.mode !== 'create' && savedLineIds.has(line.clientLineId)
+          && !(committedDraftRef.current && line.savedUnitPriceMinor === null)
           ? { sourceLineId: line.clientLineId } : {}),
+        ...(line.savedUnitPriceMinor !== null && committedLineIdsRef.current.has(line.clientLineId)
+          ? { sourceLineId: committedLineIdsRef.current.get(line.clientLineId) } : {}),
         ...(line.resetManualPrice && savedLineIds.has(line.clientLineId)
           ? { resetManualPrice: true } : {}),
         // For an unchanged automatic row, guard against silently replacing the saved final price.
@@ -1457,6 +1462,7 @@ export default function SalesOrderCommercialForm(props: Props) {
     try {
       let path = '/api/sales-orders';
       let method = 'POST';
+      const submittedLines = [...linesRef.current].reverse();
       let draftPayload = payload();
       const recovery = props.mode === 'manual-edit' ? null : committedDraftRef.current
         ? draftRecoveryTarget(
@@ -1516,7 +1522,19 @@ export default function SalesOrderCommercialForm(props: Props) {
           body: JSON.stringify({ ...draftPayload, expectedOrderRevision: latest.revision }),
         });
       }
-      if (props.mode !== 'manual-edit') committedDraftRef.current = savedOrder;
+      if (props.mode !== 'manual-edit') {
+        committedDraftRef.current = savedOrder;
+        const committedVersion = savedOrder.versions?.find((item) => item.status === 'draft');
+        const ids = new Map<string, string>();
+        for (const savedLine of committedVersion?.lines ?? []) {
+          const submitted = submittedLines[Number(savedLine.lineNumber) - 1];
+          if (submitted && submitted.variantId === savedLine.variantId
+            && compactQuantity(submitted.quantity) === compactQuantity(savedLine.quantity)) {
+            ids.set(submitted.clientLineId, savedLine.id);
+          }
+        }
+        committedLineIdsRef.current = ids;
+      }
       setSaveKey(mutationKey(`sales-${props.mode}-save`));
       if (confirmAfter && props.mode !== 'manual-edit') {
         const confirmPath = props.mode === 'amendment'
@@ -1556,17 +1574,27 @@ export default function SalesOrderCommercialForm(props: Props) {
       props.onSaved(savedOrder);
     } catch (error) {
       if (error instanceof SalesOrderUiError && error.code === 'SALES_PRICE_CHANGED') {
-        setPricingMismatch('Giá hệ thống đã thay đổi. Hệ thống đã tính lại; hãy xem từng dòng rồi lưu lại.');
-        const effectiveAt = new Date().toISOString();
-        setPricingAt(effectiveAt);
-        if (props.mode === 'manual-edit') {
-          setPriceChangeAcknowledged(true);
-          setSaveKey(mutationKey('sales-manual-edit-save'));
-        } else {
-          setConfirmKey(mutationKey(`sales-${props.mode}-confirm`));
+        setPricingMismatch('Giá có thay đổi. Hãy kiểm tra dòng vừa sửa trước khi lưu; giá các dòng khác được giữ nguyên.');
+        const details = error.details && typeof error.details === 'object'
+          ? error.details as { line?: unknown; lines?: Array<{ line?: unknown }> } : {};
+        const changedNumbers = new Set([
+          details.line,
+          ...(Array.isArray(details.lines) ? details.lines.map((item) => item?.line) : []),
+        ].map(Number).filter((value) => Number.isSafeInteger(value) && value > 0));
+        const canonicalLines = [...linesRef.current].reverse();
+        // A failed Save is not consent to replace persisted prices. Refresh only
+        // new/explicitly repriced lines, never unrelated saved rows (including 0).
+        const changedLines = canonicalLines.filter((line, index) =>
+          (line.savedUnitPriceMinor === null || line.resetManualPrice === true)
+          && (changedNumbers.size === 0 || changedNumbers.has(index + 1)));
+        setSaveKey(mutationKey(`sales-${props.mode}-save`));
+        setConfirmKey(mutationKey(`sales-${props.mode}-confirm`));
+        if (changedLines.length > 0) {
+          const effectiveAt = new Date().toISOString();
+          setPricingAt(effectiveAt);
+          await repriceLines(changedLines, effectiveAt);
         }
-        await repriceAll(effectiveAt);
-        onError('Giá hệ thống đã thay đổi; cần kiểm tra lại trước khi lưu.');
+        onError('Giá có thay đổi. Hãy kiểm tra dòng vừa sửa trước khi lưu; giá các dòng khác được giữ nguyên.');
       } else {
         if (error instanceof SalesOrderUiError && !error.retryable) {
           setSaveKey(mutationKey(`sales-${props.mode}-save`));

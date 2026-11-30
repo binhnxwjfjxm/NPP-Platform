@@ -518,6 +518,7 @@ async function prepareCommercialPayload(client, { requestContext, payload, sourc
       ? saved.finalUnitPriceMinor : systemUnitPriceMinor;
     if (
       input.expectedSystemUnitPriceMinor !== undefined
+      && !saved?.manualOverride
       && String(input.expectedSystemUnitPriceMinor) !== reviewedSystemPrice
     ) {
       return failure(
@@ -535,6 +536,7 @@ async function prepareCommercialPayload(client, { requestContext, payload, sourc
     }
     if (
       input.expectedPricingFingerprint
+      && !saved?.manualOverride
       && String(input.expectedPricingFingerprint) !== fingerprint
     ) {
       return failure(

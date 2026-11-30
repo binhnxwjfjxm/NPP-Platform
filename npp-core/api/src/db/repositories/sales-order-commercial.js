@@ -293,7 +293,7 @@ export async function copyCommercialSnapshotToDraft(client, {
         AND target.version_number = $4
         AND target.version_status = 'draft'
         AND source.installation_id = target.installation_id
-        AND source.sales_order_id = $2
+        AND source.sales_order_id = target.sales_order_id
         AND source.version_number = $3`,
     [installationId, salesOrderId, fromVersionNumber, toVersionNumber],
   );

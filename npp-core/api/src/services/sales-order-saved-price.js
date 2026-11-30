@@ -57,7 +57,8 @@ export function savedPriceTrace(version, line, source = {}) {
 export function hasSavedPriceSnapshot(version, line) {
   const trace = field(line, 'pricingTrace', 'pricing_trace_snapshot');
   const markers = (Array.isArray(trace) ? trace : []).filter((step) => step?.kind === SAVED_PRICE_KIND);
-  return markers.length === 1 && markers[0].fingerprint === signature(version, line);
+  const fingerprint = signature(version, line);
+  return fingerprint !== null && markers.length === 1 && markers[0].fingerprint === fingerprint;
 }
 
 // sourceVersion must have been selected from the locked order, never from the payload.
