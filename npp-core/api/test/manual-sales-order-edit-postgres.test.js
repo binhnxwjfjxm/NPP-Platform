@@ -614,3 +614,109 @@ test('route Hoàn thành đơn và Nộp tiền/Nợ cộng đủ dấu vết c�
     await closePool();
   }
 });
+
+test('saved split-line prices survive real LAST_PURCHASE save, confirm and reread', async () => {
+  const config = testConfig();
+  const pool = getPool(config);
+  let client;
+  try {
+    const fixture = await seedFixture(pool, config.installationId);
+    client = await pool.connect();
+    const context = {
+      ...requestContext(config.installationId, fixture.warehouseId, `saved-price.${randomUUID()}`),
+      permissions: ['core.sales-order.price.override'],
+    };
+    const currentVersion = (order) => order.versions.find((version) =>
+      String(version.versionNumber) === String(order.currentVersionNumber));
+    await client.query('BEGIN');
+    const originalPayload = payload(fixture, [
+      { variantId: fixture.firstVariantId, quantity: '2' },
+      { variantId: fixture.firstVariantId, quantity: '1' },
+      { variantId: fixture.secondVariantId, quantity: '1' },
+    ]);
+    originalPayload.priceSelectionMode = 'LAST_PURCHASE';
+    originalPayload.lines[1].manualUnitPriceMinor = '0';
+    const created = await createSalesOrder(client, { requestContext: context, payload: originalPayload });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const firstConfirm = await confirmSalesOrder(client, {
+      requestContext: context, id: created.salesOrder.id, versionNumber: 1,
+      idempotencyKey: `saved-price.initial.${randomUUID()}`,
+    });
+    assert.equal(firstConfirm.ok, true, JSON.stringify(firstConfirm));
+    const originalRows = currentVersion(firstConfirm.salesOrder).lines;
+    await client.query('COMMIT');
+    await client.query('BEGIN');
+    const historyPayload = payload(fixture, [{ variantId: fixture.firstVariantId, quantity: '1' }]);
+    historyPayload.lines[0].manualUnitPriceMinor = '0';
+    const history = await createSalesOrder(client, { requestContext: context, payload: historyPayload });
+    assert.equal(history.ok, true, JSON.stringify(history));
+    const historyConfirmed = await confirmSalesOrder(client, {
+      requestContext: context, id: history.salesOrder.id, versionNumber: 1,
+      idempotencyKey: `saved-price.history.${randomUUID()}`,
+    });
+    assert.equal(historyConfirmed.ok, true, JSON.stringify(historyConfirmed));
+    const foreignRow = currentVersion(historyConfirmed.salesOrder).lines[0];
+    await client.query('COMMIT');
+    await client.query('BEGIN');
+    let order = (await getSalesOrder(client, { requestContext: context, id: created.salesOrder.id })).salesOrder;
+    for (const otherQuantity of ['2', '3']) {
+      const rows = currentVersion(order).lines;
+      const paid = rows.find((line) => line.variantId === fixture.firstVariantId && Number(line.unitPrice) > 0);
+      const free = rows.find((line) => line.variantId === fixture.firstVariantId && Number(line.unitPrice) === 0);
+      const other = rows.find((line) => line.variantId === fixture.secondVariantId);
+      assert.ok(paid && free && other);
+      const edit = payload(fixture, []);
+      edit.priceSelectionMode = 'LAST_PURCHASE';
+      edit.expectedOrderRevision = order.revision;
+      // Reorder on every save. Identity is the saved line, not its position/SKU.
+      edit.lines = [other, free, paid].map((line) => ({
+        ...payload(fixture, [{ variantId: line.variantId, quantity: line === other ? otherQuantity : line.quantity }]).lines[0],
+        sourceLineId: line.id,
+        ...(line === free && otherQuantity === '2' ? { manualUnitPriceMinor: '0' } : {}),
+        ...(line === paid ? { expectedSystemUnitPriceMinor: '10000' } : {}),
+      }));
+      const saved = await quickEditManualSalesOrder(client, {
+        requestContext: context, id: order.id, payload: edit,
+        idempotencyKey: `saved-price.edit.${randomUUID()}`,
+      });
+      assert.equal(saved.ok, true, JSON.stringify(saved));
+      order = (await getSalesOrder(client, { requestContext: context, id: order.id })).salesOrder;
+      const version = currentVersion(order);
+      const split = version.lines.filter((line) => line.variantId === fixture.firstVariantId);
+      assert.deepEqual(split.map((line) => Number(line.unitPrice)).sort((a, b) => a - b), [0, 10000]);
+      assert.equal(split.find((line) => Number(line.unitPrice) === 0).priceSource, 'MANUAL_OVERRIDE');
+      assert.notEqual(split.find((line) => Number(line.unitPrice) > 0).priceSource, 'MANUAL_OVERRIDE');
+      assert.equal(Number(version.total), otherQuantity === '2' ? 60000 : 80000);
+      const persisted = await client.query(
+        `SELECT trim_scale(line.unit_price)::text AS price
+           FROM sales.sales_order_version_lines AS line
+           JOIN sales.sales_order_versions AS version ON version.id = line.sales_order_version_id
+          WHERE version.installation_id = $1 AND version.sales_order_id = $2
+            AND version.version_number = $3 AND line.variant_id = $4
+          ORDER BY line.unit_price`,
+        [config.installationId, order.id, order.currentVersionNumber, fixture.firstVariantId],
+      );
+      assert.deepEqual(persisted.rows.map((row) => row.price), ['0', '10000']);
+    }
+    const currentRows = currentVersion(order).lines;
+    for (const sources of [[originalRows[0].id], [foreignRow.id], [currentRows[0].id, currentRows[0].id]]) {
+      await client.query('SAVEPOINT invalid_source');
+      const bad = payload(fixture, sources.map(() => ({ variantId: currentRows[0].variantId, quantity: '1' })));
+      bad.expectedOrderRevision = order.revision;
+      bad.lines = bad.lines.map((line, index) => ({ ...line, sourceLineId: sources[index] }));
+      const rejected = await quickEditManualSalesOrder(client, {
+        requestContext: context, id: order.id, payload: bad,
+        idempotencyKey: `saved-price.invalid.${randomUUID()}`,
+      });
+      assert.equal(rejected.code, 'REVISION_CONFLICT', JSON.stringify(rejected));
+      await client.query('ROLLBACK TO SAVEPOINT invalid_source');
+      await client.query('RELEASE SAVEPOINT invalid_source');
+    }
+  } finally {
+    if (client) {
+      await client.query('ROLLBACK');
+      client.release();
+    }
+    await closePool();
+  }
+});

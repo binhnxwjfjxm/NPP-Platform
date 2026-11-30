@@ -130,7 +130,10 @@ test('manual edit rejects silent repricing of a saved zero and accepts only revi
   assert.equal(blocked.details.previousUnitPriceMinor, '0');
   assert.equal(guardManualEditStoredPrices(original, revised, {
     ...payload, priceChangeAcknowledged: true,
-  }, 2).ok, true);
+  }, 2).code, 'SALES_PRICE_CHANGED', 'global acknowledgement cannot change an untouched row');
+  assert.equal(guardManualEditStoredPrices(original, revised, {
+    ...payload, lines: [{ ...payload.lines[0], resetManualPrice: true }, payload.lines[1]],
+  }, 2).ok, true, 'explicit per-line reset remains allowed');
   assert.equal(guardManualEditStoredPrices(original, revised, {
     ...payload, priceChangeAcknowledged: true,
     lines: [{ ...payload.lines[0], expectedSystemUnitPriceMinor: '8000' }, payload.lines[1]],

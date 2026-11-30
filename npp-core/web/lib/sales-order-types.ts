@@ -28,7 +28,7 @@ export type SalesOrderChannel = {
 };
 
 export type SalesPriceStep = {
-  kind: 'RESOLUTION' | 'BASE' | 'RULE' | 'SKIPPED' | 'MANUAL_OVERRIDE' | 'HISTORY_REFERENCE';
+  kind: 'RESOLUTION' | 'BASE' | 'RULE' | 'SKIPPED' | 'MANUAL_OVERRIDE' | 'HISTORY_REFERENCE' | 'SAVED_LINE_PRICE';
   reason?: string;
   resolutionFingerprint?: string;
   channelId?: string | null;

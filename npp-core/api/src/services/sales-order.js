@@ -8,6 +8,7 @@ import * as salesOrderRepository from '../db/repositories/sales-order.js';
 import * as commercialRepository from '../db/repositories/sales-order-commercial.js';
 import * as sourceEmployeeRepository from '../db/repositories/sales-order-provenance.js';
 import * as deliveryExecutionRepository from '../db/repositories/sales-order-delivery-execution.js';
+import { hasSavedPriceSnapshot, savedLinePricing, storedVnd } from './sales-order-saved-price.js';
 import {
   allocateLargestRemainder,
   canonicalPricingFingerprint,
@@ -126,8 +127,12 @@ function preserveStoredManualLinePrices(salesOrder, payload) {
       && line.resetManualPrice !== true
       && (line.manualUnitPriceMinor === undefined
         || line.manualUnitPriceMinor === null || line.manualUnitPriceMinor === '');
+    const savedManualPrice = preserve ? storedVnd(previous.unitPrice) : null;
+    if (preserve && savedManualPrice === null) {
+      return failure('SAVED_PRICE_INVALID', 'Giá đã lưu không hợp lệ. Hãy tải lại đơn và kiểm tra.');
+    }
     lines.push(preserve
-      ? { ...line, manualUnitPriceMinor: String(previous.unitPrice) }
+      ? { ...line, manualUnitPriceMinor: savedManualPrice }
       : line);
   }
   return { ok: true, payload: { ...payload, lines } };
@@ -183,18 +188,14 @@ function guardManualEditStoredPrices(before, updated, payload, versionNumber) {
       continue;
     }
     if (contextChanged || next.priceSource === 'MANUAL_OVERRIDE'
+      || input.resetManualPrice === true
       || parseScaledDecimal(previous.quantity, { allowZero: false })
         !== parseScaledDecimal(next.quantity, { allowZero: false })) continue;
     const previousPrice = parseScaledDecimal(previous.unitPrice, { allowZero: true });
     if (previousPrice === null || nextPrice === null || previousPrice === nextPrice) continue;
 
-    // An explicit second Save after reviewing the new preview can accept the change.
-    if (payload.priceChangeAcknowledged === true
-      && input.expectedSystemUnitPriceMinor !== undefined
-      && parseScaledDecimal(input.expectedSystemUnitPriceMinor, { allowZero: true })
-        === parseScaledDecimal(next.systemUnitPrice ?? next.unitPrice, { allowZero: true })) {
-      continue;
-    }
+    // A global acknowledgement must not authorize changing unrelated saved rows.
+    // An intentional reprice is expressed by the changed inputs or per-line reset above.
     return failure(
       'SALES_PRICE_CHANGED',
       'Giá hệ thống của dòng hàng đã đổi. Hãy kiểm tra giá mới trước khi lưu lại.',
@@ -388,7 +389,7 @@ async function resolveChannel(client, { requestContext, payload }) {
   return { ok: true, channel };
 }
 
-async function prepareCommercialPayload(client, { requestContext, payload }) {
+async function prepareCommercialPayload(client, { requestContext, payload, sourceVersion = null }) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return failure('INVALID_INPUT', 'Sales Order payload is required');
   }
@@ -432,6 +433,7 @@ async function prepareCommercialPayload(client, { requestContext, payload }) {
 
   const commercialLines = [];
   const grossByLine = [];
+  const savedById = new Map((sourceVersion?.lines ?? []).map((line) => [String(line.id), line]));
   for (let index = 0; index < payload.lines.length; index += 1) {
     const input = payload.lines[index] ?? {};
     const quantity = parseScaledDecimal(input.quantity, { allowZero: false, maxWholeDigits: 14 });
@@ -440,11 +442,18 @@ async function prepareCommercialPayload(client, { requestContext, payload }) {
     }
     const manual = manualOverride(input, requestContext, index + 1);
     if (!manual.ok) return manual;
-
-    const resolutionResult = await appliedPriceService.resolveSalesOrderAppliedPrice(client, {
-      installationId: requestContext.installationId,
-      payload: priceContext(normalizedPayload, input),
-    });
+    const saved = savedLinePricing(
+      sourceVersion, savedById.get(String(input.sourceLineId ?? '').trim()), normalizedPayload, input,
+    );
+    if (saved?.errorCode) {
+      return failure(saved.errorCode, 'Giá đã lưu không hợp lệ. Hãy tải lại đơn và kiểm tra.', false, { line: index + 1 });
+    }
+    const resolutionResult = saved
+      ? { ok: true, resolution: saved }
+      : await appliedPriceService.resolveSalesOrderAppliedPrice(client, {
+        installationId: requestContext.installationId,
+        payload: priceContext(normalizedPayload, input),
+      });
 
     let baseUnitPriceMinor;
     let systemUnitPriceMinor;
@@ -485,6 +494,12 @@ async function prepareCommercialPayload(client, { requestContext, payload }) {
           channelId: salesChannelId,
         }),
       ]);
+    } else if (saved) {
+      baseUnitPriceMinor = saved.baseUnitPriceMinor;
+      systemUnitPriceMinor = saved.systemUnitPriceMinor;
+      fingerprint = saved.fingerprint;
+      systemTrace = saved.systemTrace;
+      priceSource = saved.priceSource;
     } else {
       const resolution = resolutionResult.resolution;
       baseUnitPriceMinor = String(resolution.baseUnitPriceMinor);
@@ -499,9 +514,12 @@ async function prepareCommercialPayload(client, { requestContext, payload }) {
         : 'PRICE_ENGINE';
     }
 
+    const reviewedSystemPrice = saved && !saved.manualOverride
+      ? saved.finalUnitPriceMinor : systemUnitPriceMinor;
     if (
       input.expectedSystemUnitPriceMinor !== undefined
-      && String(input.expectedSystemUnitPriceMinor) !== systemUnitPriceMinor
+      && !saved?.manualOverride
+      && String(input.expectedSystemUnitPriceMinor) !== reviewedSystemPrice
     ) {
       return failure(
         'SALES_PRICE_CHANGED',
@@ -511,13 +529,14 @@ async function prepareCommercialPayload(client, { requestContext, payload }) {
           line: index + 1,
           variantId: input.variantId,
           expectedSystemUnitPriceMinor: String(input.expectedSystemUnitPriceMinor),
-          currentSystemUnitPriceMinor: systemUnitPriceMinor,
+          currentSystemUnitPriceMinor: reviewedSystemPrice,
           currentPricingFingerprint: fingerprint,
         },
       );
     }
     if (
       input.expectedPricingFingerprint
+      && !saved?.manualOverride
       && String(input.expectedPricingFingerprint) !== fingerprint
     ) {
       return failure(
@@ -529,12 +548,12 @@ async function prepareCommercialPayload(client, { requestContext, payload }) {
           variantId: input.variantId,
           expectedPricingFingerprint: String(input.expectedPricingFingerprint),
           currentPricingFingerprint: fingerprint,
-          currentSystemUnitPriceMinor: systemUnitPriceMinor,
+          currentSystemUnitPriceMinor: reviewedSystemPrice,
         },
       );
     }
 
-    const finalUnitPriceMinor = manual.value ?? systemUnitPriceMinor;
+    const finalUnitPriceMinor = saved?.finalUnitPriceMinor ?? manual.value ?? systemUnitPriceMinor;
     const grossMinor = halfUp(quantity * BigInt(finalUnitPriceMinor), SCALE);
     grossByLine.push(grossMinor);
     commercialLines.push(Object.freeze({
@@ -547,8 +566,9 @@ async function prepareCommercialPayload(client, { requestContext, payload }) {
       systemTrace,
       fingerprint,
       priceSource,
-      manualOverride: manual.value !== null,
-      manualReason: manual.reason,
+      manualOverride: saved ? saved.manualOverride : manual.value !== null,
+      manualReason: saved ? saved.manualReason : manual.reason,
+      ...(saved ? { savedSnapshot: saved.savedSnapshot } : {}),
     }));
   }
 
@@ -830,19 +850,29 @@ export async function updateSalesOrderDraft(client, {
   id,
   versionNumber,
   payload,
+  sourceVersionNumber = null,
 }) {
   const deliveryExecution = normalizeDeliveryExecution(payload);
   if (!deliveryExecution.ok) return deliveryExecution;
 
-  // Always source saved manual prices from this order's line IDs before pricing.
-  // This prevents split rows (same SKU, different prices) being collapsed by
-  // last-purchase or current system price on subsequent saves.
-  const before = await getSalesOrder(client, { requestContext, id });
+  // Keep the source snapshot stable until the transaction commits. Normal draft
+  // edits may use only that draft's IDs; quick edit supplies the current confirmed
+  // version as a server-owned argument, never a client-selected historical version.
+  const before = await getSalesOrder(client, { requestContext, id, forUpdate: true });
   if (!before.ok) return before;
-  const preserved = preserveStoredManualLinePrices(before.salesOrder, payload);
+  const targetDraft = before.salesOrder.versions?.find((version) => version.status === 'draft'
+    && (versionNumber == null || Number(version.versionNumber) === Number(versionNumber)));
+  if (!targetDraft) return failure('SALES_ORDER_DRAFT_NOT_FOUND', 'Không tìm thấy bản nháp cần sửa.');
+  const sourceVersion = sourceVersionNumber === null ? targetDraft : before.salesOrder.versions?.find(
+    (version) => version.status === 'confirmed'
+      && String(version.versionNumber) === String(sourceVersionNumber)
+      && String(version.versionNumber) === String(before.salesOrder.currentVersionNumber),
+  );
+  if (!sourceVersion) return failure('REVISION_CONFLICT', 'Phiên bản đơn đã thay đổi. Hãy tải lại trước khi lưu.', true);
+  const preserved = preserveStoredManualLinePrices({ versions: [sourceVersion] }, payload);
   if (!preserved.ok) return preserved;
   const prepared = await prepareCommercialPayload(client, {
-    requestContext, payload: preserved.payload,
+    requestContext, payload: preserved.payload, sourceVersion,
   });
   if (!prepared.ok) return prepared;
   const result = await legacy.updateSalesOrderDraft(client, {
@@ -964,6 +994,7 @@ export async function quickEditManualSalesOrder(client, {
     requestContext,
     id,
     versionNumber: Number(draft.versionNumber),
+    sourceVersionNumber: before.salesOrder.currentVersionNumber,
     payload: {
       ...payload,
       expectedRevision: draft.revision,
@@ -1019,6 +1050,7 @@ export async function quickEditPickupSalesOrder(client, {
     requestContext,
     id,
     versionNumber: Number(draft.versionNumber),
+    sourceVersionNumber: before.salesOrder.currentVersionNumber,
     payload: {
       ...payload,
       expectedRevision: draft.revision,
@@ -1061,6 +1093,9 @@ async function verifyDraftPricing(client, {
 
   const changed = [];
   for (const line of snapshot.lines) {
+    // A matching marker is written only from a validated, server-read saved line.
+    // New and deliberately repriced rows still go through the live quote checks.
+    if (hasSavedPriceSnapshot(snapshot.version, line)) continue;
     const automatic = await appliedPriceService.resolveSalesOrderAppliedPrice(client, {
       installationId: requestContext.installationId,
       payload: {

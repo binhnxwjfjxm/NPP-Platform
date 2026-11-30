@@ -54,7 +54,8 @@ test('confirmed manual order uses one direct Sửa đơn action without exposing
   assert.match(workspace, /orderRevision=\{selected\?\.revision\}/);
   assert.match(form, /expectedOrderRevision: props\.orderRevision/);
   assert.match(form, /sourceLineId: line\.clientLineId/);
-  assert.match(form, /priceChangeAcknowledged/);
+  assert.doesNotMatch(form, /setPriceChangeAcknowledged\(true\)/);
+  assert.match(form, /repriceLines\(changedLines, effectiveAt\)/);
   assert.match(detail, />Sửa đơn<\/button>/);
   assert.match(detail, /!isManual && order\.versions/);
   assert.match(detail, /!isManual && amendment/);
