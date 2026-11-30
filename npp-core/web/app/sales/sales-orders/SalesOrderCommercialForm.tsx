@@ -1421,12 +1421,15 @@ export default function SalesOrderCommercialForm(props: Props) {
         taxRate: line.taxRate,
         discountMode: line.discountMode,
         discountValue: line.discountValue || '0',
+        // A committed row's identity is independent of whether its price was invalidated.
+        // Never fall back to the original version's IDs after a successful draft save.
         ...(props.mode !== 'create' && savedLineIds.has(line.clientLineId)
-          && !(committedDraftRef.current && line.savedUnitPriceMinor === null)
+          && !committedDraftRef.current
           ? { sourceLineId: line.clientLineId } : {}),
-        ...(line.savedUnitPriceMinor !== null && committedLineIdsRef.current.has(line.clientLineId)
+        ...(committedLineIdsRef.current.has(line.clientLineId)
           ? { sourceLineId: committedLineIdsRef.current.get(line.clientLineId) } : {}),
-        ...(line.resetManualPrice && savedLineIds.has(line.clientLineId)
+        ...(line.resetManualPrice && (committedLineIdsRef.current.has(line.clientLineId)
+          || (!committedDraftRef.current && savedLineIds.has(line.clientLineId)))
           ? { resetManualPrice: true } : {}),
         // For an unchanged automatic row, guard against silently replacing the saved final price.
         // For manual rows, only send a known system snapshot; never manufacture it from the manual price.
@@ -1462,7 +1465,7 @@ export default function SalesOrderCommercialForm(props: Props) {
     try {
       let path = '/api/sales-orders';
       let method = 'POST';
-      const submittedLines = [...linesRef.current].reverse();
+      const submittedLines = [...lines].reverse();
       let draftPayload = payload();
       const recovery = props.mode === 'manual-edit' ? null : committedDraftRef.current
         ? draftRecoveryTarget(

@@ -14,8 +14,10 @@ test('Issue #791 Lô C keeps price override permission, allows zero/no-reason an
   assert.match(service, /MONEY_PATTERN = \/\^\(\?:0\|\[1-9\]\\d/);
   assert.doesNotMatch(service, /PRICE_OVERRIDE_REASON_REQUIRED/);
   assert.match(service, /reason: reason \|\| null/);
-  assert.match(service, /manualOverride: manual\.value !== null/);
-  assert.match(repository, /const source = line\.manualOverride\s*\? 'MANUAL_OVERRIDE'/);
+  assert.match(service, /manualOverride: saved \? saved\.manualOverride : manual\.value !== null/);
+  assert.match(service, /manualReason: saved \? saved\.manualReason : manual\.reason/);
+  assert.match(repository, /const source = line\.savedSnapshot \? line\.priceSource : line\.manualOverride\s*\? 'MANUAL_OVERRIDE'/);
+  assert.match(repository, /const trace = line\.savedSnapshot\?\.trace \?\?/);
   assert.match(repository, /line\.priceSource === 'HISTORY_REFERENCE' \? 'HISTORY_REFERENCE' : 'PRICE_ENGINE'/);
   assert.match(repository, /beforeUnitPriceMinor: line\.systemUnitPriceMinor/);
   assert.match(repository, /afterUnitPriceMinor: line\.finalUnitPriceMinor/);
