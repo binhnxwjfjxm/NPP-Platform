@@ -1,0 +1,176 @@
+name: PR1339 reconciliation preparation
+on:
+  push:
+    branches: [agent/pr1339-reconcile-runner]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: afee3bf5bd80bc75669bdb0d884b90555e5dff36
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Apply focused reconciliation patch and regressions
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path('npp-core/web/app/sales/sales-orders/SalesOrderCommercialForm.tsx')
+          s = p.read_text()
+          assert s.count('  apiRequest,\n') == 1
+          s = s.replace('  apiRequest,\n', '  apiRequest,\n  normalizeSalesOrder,\n', 1)
+          start = s.index('      setDraftOrderId(saved.id || existingDraftId);')
+          end = s.index("      if (mode === 'manual-edit')", start)
+          old = s[start:end]
+          assert 'persistedLines[index]' in old and 'committedLineIdsRef.current.set' in old
+          replacement = '''      saved = normalizeSalesOrder(saved);
+                setDraftOrderId(saved.id || existingDraftId);
+                setDraftRevision(saved.currentVersion?.revision ?? draftRevision);
+                const persistedLines = [...(saved.currentVersion?.lines ?? [])].reverse();
+                // Bind the response to the submitted UI identities, not to a later render's order.
+                const persistedByClientId = new Map(lines.map((line, index) => [
+                  line.clientLineId, persistedLines[index],
+                ]));
+                // A confirm failure can be retried before React applies the queued state update.
+                // Refresh source IDs synchronously; keep state updater functions free of side effects.
+                for (const [clientLineId, savedLine] of persistedByClientId) {
+                  if (savedLine?.id) committedLineIdsRef.current.set(clientLineId, savedLine.id);
+                }
+                setLines((current) => current.map((line) => {
+                  const savedLine = persistedByClientId.get(line.clientLineId);
+                  if (!savedLine) return line;
+                  return {
+                    ...line,
+                    savedUnitPriceMinor: savedLine.unitPrice,
+                    systemUnitPriceMinor: savedLine.systemUnitPrice ?? '',
+                    baseUnitPriceMinor: savedLine.baseUnitPrice ?? '',
+                    pricingFingerprint: resolutionFingerprint(savedLine.pricingTrace ?? []),
+                    priceSteps: savedLine.pricingTrace ?? [],
+                    resolvingPrice: false,
+                    priceError: null,
+                    pricingErrorCode: null,
+                  };
+                }));
+          '''
+          replacement = replacement.splitlines()
+          replacement = '\n'.join([replacement[0]] + [line[10:] if line.startswith('          ') else line for line in replacement[1:]]) + '\n'
+          s = s[:start] + replacement + s[end:]
+          assert s.count('onSaved(saved);') >= 2
+          s = s.replace('onSaved(saved);', 'onSaved(normalizeSalesOrder(saved));')
+          p.write_text(s)
+          tests = Path('npp-core/web/tests/sales-order-draft-save-retry.test.mjs')
+          tests.parent.mkdir(parents=True, exist_ok=True)
+          tests.write_text(r'''import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import test from 'node:test';
+          import { runInNewContext } from 'node:vm';
+          import ts from 'typescript';
+
+          const source = readFileSync(new URL('../app/sales/sales-orders/SalesOrderCommercialForm.tsx', import.meta.url), 'utf8');
+          const start = source.indexOf('      setDraftOrderId(saved.id || existingDraftId);');
+          const end = source.indexOf("      if (mode === 'manual-edit')", start);
+          assert.ok(start > 0 && end > start);
+          const reconciliation = ts.transpile(source.slice(start, end), { target: ts.ScriptTarget.ES2022 });
+
+          function applySavedResponse(lines, persisted, sourceIds = new Map()) {
+            let update;
+            let revision;
+            runInNewContext(reconciliation, {
+              lines,
+              saved: { id: 'order-1', currentVersion: { revision: '2', lines: persisted } },
+              existingDraftId: 'order-1',
+              draftRevision: '1',
+              committedLineIdsRef: { current: sourceIds },
+              setDraftOrderId() {},
+              setDraftRevision(value) { revision = value; },
+              setLines(value) { update = value; },
+              resolutionFingerprint(steps) { return steps.find((step) => step.kind === 'RESOLUTION')?.resolutionFingerprint ?? ''; },
+            });
+            return { update, sourceIds, revision };
+          }
+
+          const uiLines = () => [
+            { clientLineId: 'ui-zero', variantId: 'same-sku', manualUnitPriceMinor: '0', savedUnitPriceMinor: '0' },
+            { clientLineId: 'ui-paid', variantId: 'same-sku', manualUnitPriceMinor: '', savedUnitPriceMinor: '40000' },
+          ];
+          const savedLines = (suffix) => [
+            { id: `paid-${suffix}`, unitPrice: '40000', systemUnitPrice: '40000', baseUnitPrice: '50000', pricingTrace: [{ kind: 'RESOLUTION', resolutionFingerprint: 'paid-fingerprint' }] },
+            { id: `zero-${suffix}`, unitPrice: '0', systemUnitPrice: null, baseUnitPrice: undefined, pricingTrace: [] },
+          ];
+
+          test('save response is normalized before reconciling server-owned line facts', () => {
+            assert.match(source.slice(Math.max(0, start - 120), start), /saved = normalizeSalesOrder\(saved\);\s*$/);
+            assert.ok(!source.includes('onSaved(saved);'), 'all save/confirm callbacks receive normalized orders');
+          });
+
+          test('save then failed confirm retries with new source IDs before queued React updates run', () => {
+            const lines = uiLines();
+            const first = applySavedResponse(lines, savedLines('v2'));
+            assert.equal(first.sourceIds.get('ui-zero'), 'zero-v2');
+            assert.equal(first.sourceIds.get('ui-paid'), 'paid-v2');
+            assert.equal(first.revision, '2');
+            // Confirm fails: a subsequent save must use the latest server identities.
+            const retryPayload = lines.map((line) => ({ sourceLineId: first.sourceIds.get(line.clientLineId), unitPriceOverride: line.manualUnitPriceMinor || null })).reverse();
+            assert.deepEqual(retryPayload, [
+              { sourceLineId: 'paid-v2', unitPriceOverride: null },
+              { sourceLineId: 'zero-v2', unitPriceOverride: '0' },
+            ]);
+            const nextLines = first.update(lines);
+            const second = applySavedResponse(nextLines, savedLines('v3'), first.sourceIds);
+            assert.equal(second.sourceIds.get('ui-paid'), 'paid-v3');
+            assert.equal(second.sourceIds.get('ui-zero'), 'zero-v3');
+            assert.equal(second.update(nextLines)[0].savedUnitPriceMinor, '0');
+            assert.equal(second.update(nextLines)[1].savedUnitPriceMinor, '40000');
+          });
+
+          test('reordered UI retains paid/zero facts and missing snapshots remain empty, not zero', () => {
+            const lines = uiLines();
+            const result = applySavedResponse(lines, savedLines('v2'));
+            const reordered = result.update([...lines].reverse());
+            assert.equal(reordered[0].clientLineId, 'ui-paid');
+            assert.equal(reordered[0].savedUnitPriceMinor, '40000');
+            assert.equal(reordered[0].pricingFingerprint, 'paid-fingerprint');
+            assert.equal(reordered[1].clientLineId, 'ui-zero');
+            assert.equal(reordered[1].manualUnitPriceMinor, '0');
+            assert.equal(reordered[1].savedUnitPriceMinor, '0');
+            assert.equal(reordered[1].baseUnitPriceMinor, '');
+            assert.equal(reordered[1].systemUnitPriceMinor, '');
+            const snapshot = [...result.sourceIds];
+            result.update(lines);
+            result.update(lines);
+            assert.deepEqual([...result.sourceIds], snapshot, 'React updater replay must not mutate source IDs');
+          });
+          ''')
+          PY
+          git diff --check
+          git diff --stat
+      - name: Install web dependencies
+        run: npm --prefix npp-core/web ci --no-audit --no-fund > /tmp/web-install.log 2>&1 || { tail -80 /tmp/web-install.log; exit 1; }
+      - name: Run draft save retry regressions
+        run: node --test npp-core/web/tests/sales-order-draft-save-retry.test.mjs
+      - name: Typecheck Company web
+        run: npm --prefix npp-core/web run typecheck > /tmp/typecheck.log 2>&1 || { tail -100 /tmp/typecheck.log; exit 1; }
+      - name: Publish application-only candidate, not PR or production
+        run: |
+          git config user.name 'NPP task agent'
+          git config user.email 'npp-task-agent@users.noreply.github.com'
+          git add npp-core/web/app/sales/sales-orders/SalesOrderCommercialForm.tsx npp-core/web/tests/sales-order-draft-save-retry.test.mjs
+          git diff --cached --check
+          git commit -m 'fix(company): normalize saved orders and reconcile retry source IDs synchronously'
+          git push origin HEAD:refs/heads/agent/pr1339-reconcile-candidate
+          echo "CANDIDATE_SHA=$(git rev-parse HEAD)"
+      - name: Summarize previous failed API job without repeated full log fetches
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/binhnxwjfjxm/NPP-Platform/actions/jobs/141666538050/logs > /tmp/old-api.log || exit 0
+          grep -n -A 20 -B 3 -E 'not ok|error:|AssertionError|failureType:|ERR_ASSERTION|##\[error\]' /tmp/old-api.log | tail -220 || true
