@@ -82,7 +82,7 @@ replacement='''      if (error instanceof SalesOrderUiError && error.code === 'S
 text=text[:start]+replacement+text[end:]
 p.write_text(text)
 replace(form, "  if (step.kind === 'HISTORY_REFERENCE')", "  if (step.kind === 'SAVED_LINE_PRICE') return 'Giá đã lưu';\n  if (step.kind === 'HISTORY_REFERENCE')")
-replace(f'{web}/lib/sales-order-types.ts', "| 'HISTORY_REFERENCE';", "| 'HISTORY_REFERENCE' | 'SAVED_LINE_PRICE';")
+replace(f'{web}/lib/sales-order-types.ts', "  kind: 'RESOLUTION' | 'BASE' | 'RULE' | 'SKIPPED' | 'MANUAL_OVERRIDE' | 'HISTORY_REFERENCE';", "  kind: 'RESOLUTION' | 'BASE' | 'RULE' | 'SKIPPED' | 'MANUAL_OVERRIDE' | 'HISTORY_REFERENCE' | 'SAVED_LINE_PRICE';")
 contract=f'{api}/test/manual-delivery-quick-edit-contract.test.js'
 replace(contract,
 '''    ...payload, priceChangeAcknowledged: true,
