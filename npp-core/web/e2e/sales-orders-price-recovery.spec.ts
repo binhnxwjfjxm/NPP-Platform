@@ -253,6 +253,15 @@ async function mockRecoveryApis(page: Page) {
     updateCount += 1;
     savedPayload = route.request().postDataJSON() as Record<string, unknown>;
     updateExpectedRevision = savedPayload.expectedRevision;
+    if (confirmCount === 1 && systemPrice === '9100') {
+      const lines = savedPayload.lines as Array<Record<string, unknown>>;
+      // The API would reuse the stale committed snapshot if a source ID were sent.
+      expect(lines).toHaveLength(1);
+      expect(lines[0].sourceLineId).toBeUndefined();
+      expect(lines[0].resetManualPrice).toBeUndefined();
+      expect(lines[0].expectedSystemUnitPriceMinor).toBe('9100');
+      expect(lines[0].expectedPricingFingerprint).toBe('pricing-recovery-9100');
+    }
     await route.fulfill({ status: 200, json: orderEnvelope(savedPayload, 'draft', '2') });
   });
 

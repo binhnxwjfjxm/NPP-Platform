@@ -609,6 +609,7 @@ export default function SalesOrderCommercialForm(props: Props) {
   // A saved draft receives new row IDs. Keep UI identity stable but send the
   // actual committed IDs on a retry after confirmation failed.
   const committedLineIdsRef = useRef(new Map<string, string>());
+  const refreshedCommittedPriceIdsRef = useRef(new Set<string>());
   const [addresses, setAddresses] = useState<CustomerAddress[]>([]);
   const [taxReady, setTaxReady] = useState(Boolean(version?.lines?.length));
   const [skuTerm, setSkuTerm] = useState('');
@@ -1427,6 +1428,8 @@ export default function SalesOrderCommercialForm(props: Props) {
           && !committedDraftRef.current
           ? { sourceLineId: line.clientLineId } : {}),
         ...(committedLineIdsRef.current.has(line.clientLineId)
+          && (!refreshedCommittedPriceIdsRef.current.has(line.clientLineId)
+            || Boolean(line.manualUnitPriceMinor) || line.resetManualPrice === true)
           ? { sourceLineId: committedLineIdsRef.current.get(line.clientLineId) } : {}),
         ...(line.resetManualPrice && (committedLineIdsRef.current.has(line.clientLineId)
           || (!committedDraftRef.current && savedLineIds.has(line.clientLineId)))
@@ -1537,6 +1540,7 @@ export default function SalesOrderCommercialForm(props: Props) {
           }
         }
         committedLineIdsRef.current = ids;
+        refreshedCommittedPriceIdsRef.current.clear();
       }
       setSaveKey(mutationKey(`sales-${props.mode}-save`));
       if (confirmAfter && props.mode !== 'manual-edit') {
@@ -1593,6 +1597,15 @@ export default function SalesOrderCommercialForm(props: Props) {
         setSaveKey(mutationKey(`sales-${props.mode}-save`));
         setConfirmKey(mutationKey(`sales-${props.mode}-confirm`));
         if (changedLines.length > 0) {
+          // A refreshed automatic quote must be resolved again at the next save,
+          // not silently replaced by the old committed price snapshot. Keep the
+          // source identity for manual prices (including zero) and explicit resets.
+          for (const line of changedLines) {
+            if (committedLineIdsRef.current.has(line.clientLineId)
+              && !line.manualUnitPriceMinor && !line.resetManualPrice) {
+              refreshedCommittedPriceIdsRef.current.add(line.clientLineId);
+            }
+          }
           const effectiveAt = new Date().toISOString();
           setPricingAt(effectiveAt);
           await repriceLines(changedLines, effectiveAt);

@@ -28,11 +28,12 @@ test('committed IDs survive invalidated prices and reset targets the current row
   const end = form.indexOf('// For an unchanged automatic row', start);
   assert.ok(start > 0 && end > start);
   const spreads = form.slice(start, end);
-  const evaluate = (line, { committed = true, entries = [], original = [], mode = 'draft' } = {}) => {
+  const evaluate = (line, { committed = true, entries = [], original = [], refreshed = [], mode = 'draft' } = {}) => {
     const result = runInNewContext(`({${spreads}})`, {
       line, props: { mode }, savedLineIds: new Set(original),
       committedDraftRef: { current: committed ? {} : null },
       committedLineIdsRef: { current: new Map(entries) },
+      refreshedCommittedPriceIdsRef: { current: new Set(refreshed) },
     });
     return { ...result };
   };
@@ -45,4 +46,27 @@ test('committed IDs survive invalidated prices and reset targets the current row
   assert.deepEqual(evaluate({ clientLineId: 'removed', savedUnitPriceMinor: '0' }, base), {});
   assert.deepEqual(evaluate({ clientLineId: 'zero', resetManualPrice: true }, { committed: false, original: ['zero'] }), { sourceLineId: 'zero', resetManualPrice: true });
   assert.deepEqual(evaluate({ clientLineId: 'unsaved', resetManualPrice: true }, base), {});
+  const afterMismatch = { ...base, refreshed: ['new'] };
+  assert.deepEqual(evaluate({ clientLineId: 'new', savedUnitPriceMinor: null }, afterMismatch), {});
+  assert.deepEqual(evaluate({ clientLineId: 'paid', savedUnitPriceMinor: '40000' }, afterMismatch), { sourceLineId: 'paid-v2' });
+  assert.deepEqual(evaluate({ clientLineId: 'new', manualUnitPriceMinor: '0' }, afterMismatch), { sourceLineId: 'new-v2' });
+  assert.deepEqual(evaluate({ clientLineId: 'new', resetManualPrice: true }, afterMismatch), { sourceLineId: 'new-v2', resetManualPrice: true });
+});
+
+// Execute the actual mismatch invalidation loop; it must not drop manual provenance.
+test('price mismatch invalidates only refreshed automatic committed snapshots', async () => {
+  const form = await read('app/sales/sales-orders/SalesOrderCommercialForm.tsx');
+  const start = form.indexOf('for (const line of changedLines) {');
+  const end = form.indexOf('const effectiveAt', start);
+  assert.ok(start > 0 && end > start);
+  const refreshed = new Set();
+  const committed = new Map([['auto', 'auto-v2'], ['zero', 'zero-v2'], ['reset', 'reset-v2'], ['untouched', 'untouched-v2']]);
+  runInNewContext(form.slice(start, end), {
+    changedLines: [{ clientLineId: 'auto', manualUnitPriceMinor: '' }, { clientLineId: 'zero', manualUnitPriceMinor: '0' }, { clientLineId: 'reset', resetManualPrice: true }, { clientLineId: 'new' }],
+    committedLineIdsRef: { current: committed },
+    refreshedCommittedPriceIdsRef: { current: refreshed },
+  });
+  assert.deepEqual([...refreshed], ['auto']);
+  assert.equal(committed.size, 4);
+  assert.match(form, /committedLineIdsRef\.current = ids;\s*refreshedCommittedPriceIdsRef\.current\.clear\(\);/);
 });
