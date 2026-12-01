@@ -434,6 +434,11 @@ export async function importProductUnits(client, { installationId, payload, crea
     }
   }
 
+  // Match all other identifier-claiming catalog writes. The standalone
+  // unit import assigns variants before adding barcodes, so acquire the
+  // installation gate before any catalog lookup or row lock.
+  await lockComboCatalogWrites(client, installationId);
+
   let unitsCreated = 0;
   let variantsAssigned = 0;
   let barcodesCreated = 0;
