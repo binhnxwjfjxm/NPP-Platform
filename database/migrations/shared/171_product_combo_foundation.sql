@@ -122,11 +122,22 @@ FROM (
 ) AS existing_identifiers
 ON CONFLICT DO NOTHING;
 
+-- Serialize identifier-claiming catalog writes per installation, never
+-- cross-installation reads, pricing, stock or sales operations. Application
+-- entrypoints acquire this before taking product/variant rows FOR UPDATE.
+CREATE FUNCTION shared.lock_combo_catalog_writes(p_installation_id text)
+RETURNS void LANGUAGE plpgsql AS $catalog_lock$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended('npp:combo-catalog:' || p_installation_id, 0));
+END;
+$catalog_lock$;
+
 CREATE FUNCTION shared.claim_combo_catalog_identifier(
   p_installation_id text, p_identifier text, p_owner_kind text, p_combo_id uuid
 ) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
   IF p_identifier IS NULL THEN RETURN; END IF;
+  PERFORM shared.lock_combo_catalog_writes(p_installation_id);
   INSERT INTO shared.combo_catalog_identifiers AS claimed (installation_id, identifier, owner_kind, combo_id)
   VALUES (p_installation_id, upper(btrim(p_identifier)), p_owner_kind, p_combo_id)
   ON CONFLICT (installation_id, identifier) DO UPDATE
@@ -139,7 +150,7 @@ BEGIN
   END IF;
 END;
 $$;
-CREATE FUNCTION shared.guard_combo_catalog_identifier() RETURNS trigger LANGUAGE plpgsql AS $
+CREATE FUNCTION shared.guard_combo_catalog_identifier() RETURNS trigger LANGUAGE plpgsql AS $catalog_guard$
 DECLARE
   claim_identifier text;
 BEGIN
@@ -175,7 +186,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END;
-$$;
+$catalog_guard$;
 CREATE TRIGGER combo_catalog_product_claim AFTER INSERT OR UPDATE OF installation_id, code
 ON shared.products FOR EACH ROW EXECUTE FUNCTION shared.guard_combo_catalog_identifier();
 CREATE TRIGGER combo_catalog_variant_claim AFTER INSERT OR UPDATE OF installation_id, sku

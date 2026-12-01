@@ -1,3 +1,4 @@
+import { lockComboCatalogWrites } from '../db/repositories/combo-catalog-lock.js';
 import * as categoryRepo from '../db/repositories/product-categories.js';
 import * as brandRepo from '../db/repositories/product-brands.js';
 import * as productRepo from '../db/repositories/products.js';
@@ -291,6 +292,7 @@ export async function createProduct(client, { installationId, payload, createdBy
   if (!validation.ok) return validation;
   const next = validation.normalized;
   if (next.isOrderable) return invalid('INVALID_ORDERABLE_STATUS', 'Create the product and an active sellable SKU before enabling ordering');
+  await lockComboCatalogWrites(client, installationId);
   const category = await resolveCategory(client, { installationId, categoryId: next.categoryId });
   if (!category.ok) return category;
   const brand = await resolveBrand(client, { installationId, brandId: next.brandId });
@@ -360,6 +362,7 @@ export async function updateProduct(client, { id, installationId, payload, updat
 
 export async function createProductVariant(client, { installationId, productId, payload, createdBy }) {
   if (!validUuid(productId)) return invalid('INVALID_PRODUCT_ID', 'Product ID must be a valid UUID');
+  await lockComboCatalogWrites(client, installationId);
   const product = await productRepo.getProductByIdForInstallationForUpdate(client, { id: productId.trim(), installationId });
   if (!product) return invalid('PRODUCT_NOT_FOUND', 'Product not found');
   const validation = validateProductVariantInput(payload);
@@ -450,6 +453,9 @@ export async function importProducts(client, { installationId, payload, createdB
     rows.push(row);
   }
 
+  // A single import may claim product codes and SKUs in arbitrary row order.
+  // Acquire the installation-scoped gate before snapshots or row locks.
+  await lockComboCatalogWrites(client, installationId);
   const existingProducts = await productRepo.getProductsByIdsOrCodes(client, {
     installationId,
     ids: rows.filter((row) => row.id).map((row) => row.id),

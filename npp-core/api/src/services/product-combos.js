@@ -1,3 +1,4 @@
+import { lockComboCatalogWrites } from '../db/repositories/combo-catalog-lock.js';
 import { createHash, randomUUID } from 'node:crypto';
 import * as repo from '../db/repositories/product-combos.js';
 import * as priceRepo from '../db/repositories/pricing.js';
@@ -140,6 +141,7 @@ export async function getCombo(client, { installationId, id }) {
 
 // All mutations run inside the route's canonical audited transaction.
 export async function createCombo(client, { installationId, payload, actorId }) {
+  await lockComboCatalogWrites(client, installationId);
   const id = randomUUID();
   const checked = await prepareDefinition(client, installationId, id, payload);
   if (!checked.ok) return checked;
@@ -149,6 +151,7 @@ export async function createCombo(client, { installationId, payload, actorId }) 
 }
 export async function updateCombo(client, { installationId, id, payload, actorId }) {
   if (!uuid(id)) return failure('COMBO_NOT_FOUND', 'Không tìm thấy combo');
+  await lockComboCatalogWrites(client, installationId);
   const previous = mapCombo(await repo.getCombo(client, { installationId, id, forUpdate: true }));
   if (!previous) return failure('COMBO_NOT_FOUND', 'Không tìm thấy combo');
   if (!revisionMatches(payload?.expectedRevision, previous.revision)) return failure('COMBO_REVISION_CONFLICT', 'Combo đã được thay đổi, hãy tải lại');

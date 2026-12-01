@@ -98,6 +98,27 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     ]);
     assert.deepEqual(swapped.map(row=>row.status).sort(),[201,409]);
     assert.equal((await pool.query("SELECT count(*)::int n FROM shared.product_combos WHERE installation_id=$1 AND sku IN ('SWAP-A','SWAP-B')",[installationId])).rows[0].n,1);
+    // The old product importer claims product codes followed by variant SKUs.
+    // Crossed identifiers are legal ordinary PRODUCT claims; both imports
+    // must succeed even when their transactions overlap.
+    const importPayload=(code,sku)=>({products:[{
+      code,name:code,isCatalogVisible:true,isOrderable:false,isActive:true,
+      variants:[{sku,name:sku,variantKind:'BASE',isInventoryBase:true,isSellable:true,isCatalogVisible:true,isActive:true}],
+    }]});
+    const importRequest=async(body)=>{
+      const response=await fetch('http://127.0.0.1:'+server.address().port+'/api/products/import',{
+        method:'POST',headers:{Authorization:'Bearer '+config.backendApiToken,'Content-Type':'application/json','Idempotency-Key':'import-'+randomUUID()},
+        body:JSON.stringify(body),
+      });
+      return {status:response.status,json:await response.json()};
+    };
+    const crossedImports=await Promise.all([
+      importRequest(importPayload('IMPORT-CROSS-A','IMPORT-CROSS-B')),
+      importRequest(importPayload('IMPORT-CROSS-B','IMPORT-CROSS-A')),
+    ]);
+    assert.deepEqual(crossedImports.map(row=>row.status),[201,201],JSON.stringify(crossedImports));
+    const imported=await pool.query("SELECT count(*)::int n FROM shared.products WHERE installation_id=$1 AND code IN ('IMPORT-CROSS-A','IMPORT-CROSS-B')",[installationId]);
+    assert.equal(imported.rows[0].n,2);
     const ids=[];
     for(const [i,price] of ['4190000','4290000','7090000'].entries()){
       const payload=definition(f,'COMBO'+(i+1)),key='create-'+randomUUID();
