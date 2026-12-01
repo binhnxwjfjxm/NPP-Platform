@@ -166,7 +166,7 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     const scopedList=await pricing.createPriceList(pool,{installationId,payload:{code:'CH-SPECIAL',name:'Giá riêng',listType:'CHANNEL',channelId:f.channel},createdBy:ACTOR});
     assert.equal(scopedList.ok,true,JSON.stringify(scopedList));
     const ruleCollection='/'+id+'/prices';
-    const ruleInput={priceListId:scopedList.priceList.id,adjustmentType:'FIXED_PRICE',amountMinor:'4100000',externalRuleCode:'COMBO-RULE-1'};
+    const ruleInput={priceListId:scopedList.priceList.id,adjustmentType:'FIXED_PRICE',amountMinor:'4100000',maxQuantity:'10',externalRuleCode:'COMBO-RULE-1'};
     for(const unsupported of [{sourceKind:'IMPORT'},{sourceKey:'IMPORT-KEY'},{comboId:ids[1]},{variantId:f.pack},{sourceMetadata:[]}]) {
       const rejected=await request(ruleCollection,'POST',{...ruleInput,...unsupported});
       assert.equal(rejected.status,400,JSON.stringify(rejected.json));
@@ -182,6 +182,13 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     const quote=(warehouseId,channelId=f.channel,bundleCount='1')=>service.previewCombo(pool,{requestContext:ctx,id,payload:{warehouseId,bundleCount,channelId,customerId:f.customer,priceAt:START}});
     const scopedQuote=await quote(f.warehouseId);
     assert.equal(scopedQuote.preview.basisTotalMinor,'4100000');
+    // Quantity bounds are inclusive, unlike the half-open effective time range.
+    const atMaximum=await quote(f.warehouseId,f.channel,'10');
+    assert.equal(atMaximum.ok,true,JSON.stringify(atMaximum));
+    assert.equal(atMaximum.preview.basisTotalMinor,'41000000');
+    const beyondMaximum=await quote(f.warehouseId,f.channel,'11');
+    assert.equal(beyondMaximum.ok,true,JSON.stringify(beyondMaximum));
+    assert.equal(beyondMaximum.preview.basisTotalMinor,'46090000');
     assert.ok(scopedQuote.preview.price.steps.some(step=>step.externalRuleCode==='COMBO-RULE-1'));
     assert.equal((await quote(f.warehouseId,f.channel2)).preview.basisTotalMinor,'4190000');
     const rulePath='/'+id+'/prices/'+scopedRule.json.data.id;

@@ -151,7 +151,7 @@ test('tạo combo từ SKU thực, xem giá tham chiếu, lưu giá nền và m�
   await modal.getByTestId('combo-tax').selectOption('INCLUSIVE');
   await modal.getByTestId('combo-component-search').fill(sku);
   await modal.getByRole('button',{name:'Tìm hàng',exact:true}).click();
-  const option=modal.getByRole('button',{name:new RegExp(sku)});
+  const option=modal.getByRole('button',{name:new RegExp('^'+sku+' — ')});
   await option.click();
   await expect(option).toBeDisabled();
   await modal.getByRole('textbox',{name:'Số lượng '+sku,exact:true}).fill('5');
@@ -178,6 +178,7 @@ test('tạo combo từ SKU thực, xem giá tham chiếu, lưu giá nền và m�
   await modal.getByRole('button',{name:'Chính sách giá',exact:true}).click();
   await modal.getByTestId('combo-price-list').selectOption(list.id);
   await modal.getByTestId('combo-price-value').fill('4190000');
+  await modal.getByLabel('Tối đa số bộ (bao gồm)',{exact:true}).fill('10');
   await modal.getByLabel('Từ thời điểm (giờ VN)',{exact:true}).fill('2026-12-05T00:00');
   await modal.getByLabel('Đến trước thời điểm (giờ VN)',{exact:true}).fill('2026-12-21T00:00');
   await modal.getByTestId('save-combo-price').click();
@@ -202,6 +203,8 @@ test('tạo combo từ SKU thực, xem giá tham chiếu, lưu giá nền và m�
   const saved = (await prices.json()).data;
   expect(saved).toHaveLength(1);
   expect(saved[0].amountMinor).toBe('4190000');
+  expect(Number(saved[0].maxQuantity)).toBe(10);
+  await expect(modal.getByText('Từ 0 đến 10 (bao gồm)',{exact:true})).toBeVisible();
   expect(new Date(saved[0].effectiveFrom).toISOString()).toBe('2026-12-04T17:00:00.000Z');
   expect(new Date(saved[0].effectiveTo).toISOString()).toBe('2026-12-20T17:00:00.000Z');
   const ordinary = await request.get('/api/products?search='+comboCode);
