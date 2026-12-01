@@ -385,6 +385,18 @@ function lineTotal(quantityScaled, unitPriceMinor) {
 
 // Combo pricing shares the same existing item validation and resolver.
 export function normalizeComboPriceItem(payload, comboId) {
+  // Manual combo-rule management only. Do not silently accept unsupported
+  // import/code provenance or a different target in the management endpoint.
+  if (payload.sourceKind != null && upper(payload.sourceKind) !== 'ADMIN') {
+    return invalid('INVALID_SOURCE_KIND', 'Combo chỉ hỗ trợ quy tắc giá tạo thủ công');
+  }
+  if (payload.sourceKey != null && payload.sourceKey !== '') {
+    return invalid('INVALID_SOURCE_KEY', 'Combo chưa hỗ trợ mã nguồn nhập giá');
+  }
+  if ((payload.variantId != null && text(payload.variantId) !== comboId)
+      || (payload.comboId != null && text(payload.comboId) !== comboId)) {
+    return invalid('INVALID_COMBO_ID', 'Không thể đổi mã combo của quy tắc giá');
+  }
   return validatePriceItemInput({ ...payload, variantId: comboId, sourceKind: 'ADMIN', sourceKey: null });
 }
 

@@ -76,6 +76,8 @@ CREATE TABLE shared.product_combo_price_items (
   source_kind text NOT NULL DEFAULT 'ADMIN' CHECK (source_kind = 'ADMIN'),
   source_key text NULL CHECK (source_key IS NULL),
   external_rule_code text NULL CHECK (external_rule_code IS NULL OR char_length(btrim(external_rule_code)) BETWEEN 1 AND 128),
+  note text NULL CHECK (note IS NULL OR char_length(note) <= 2000),
+  source_metadata jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(source_metadata) = 'object'),
   is_active boolean NOT NULL DEFAULT true,
   revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
   created_at timestamptz NOT NULL DEFAULT now(),

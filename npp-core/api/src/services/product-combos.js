@@ -46,7 +46,9 @@ function mapPrice(row) {
     id: row.id, comboId: row.combo_id, priceListId: row.price_list_id, adjustmentType: row.adjustment_type,
     amountMinor: row.amount_minor === null ? null : String(row.amount_minor), rateBps: row.rate_bps,
     minQuantity: String(row.min_quantity), maxQuantity: row.max_quantity === null ? null : String(row.max_quantity),
-    effectiveFrom: row.effective_from, effectiveTo: row.effective_to, externalRuleCode: row.external_rule_code, isActive: row.is_active,
+    effectiveFrom: row.effective_from, effectiveTo: row.effective_to,
+    sourceKind: row.source_kind, sourceKey: row.source_key, externalRuleCode: row.external_rule_code,
+    note: row.note, sourceMetadata: row.source_metadata, isActive: row.is_active,
     revision: String(row.revision), updatedAt: row.updated_at,
   };
 }

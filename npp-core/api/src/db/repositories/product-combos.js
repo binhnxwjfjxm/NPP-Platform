@@ -63,14 +63,14 @@ export async function getPriceItem(client, { installationId, id, itemId, forUpda
 
 export async function insertPriceItem(client, { installationId, id, itemId, data, actorId }) {
   return (await client.query(
-    'INSERT INTO shared.product_combo_price_items (installation_id,combo_id,id,price_list_id,adjustment_type,amount_minor,rate_bps,min_quantity,max_quantity,effective_from,effective_to,external_rule_code,is_active,created_by,updated_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14) RETURNING *',
-    [installationId,id,itemId,data.priceListId,data.adjustmentType,data.amountMinor,data.rateBps,data.minQuantity,data.maxQuantity,data.effectiveFrom,data.effectiveTo,data.externalRuleCode,data.isActive,actorId],
+    'INSERT INTO shared.product_combo_price_items (installation_id,combo_id,id,price_list_id,adjustment_type,amount_minor,rate_bps,min_quantity,max_quantity,effective_from,effective_to,external_rule_code,note,source_metadata,is_active,created_by,updated_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$16) RETURNING *',
+    [installationId,id,itemId,data.priceListId,data.adjustmentType,data.amountMinor,data.rateBps,data.minQuantity,data.maxQuantity,data.effectiveFrom,data.effectiveTo,data.externalRuleCode,data.note,data.sourceMetadata??{},data.isActive,actorId],
   )).rows[0];
 }
 
 export async function updatePriceItem(client, { installationId, id, itemId, data, actorId }) {
   return (await client.query(
-    'UPDATE shared.product_combo_price_items SET amount_minor=$4,rate_bps=$5,min_quantity=$6,max_quantity=$7,effective_from=$8,effective_to=$9,external_rule_code=$10,is_active=$11,revision=revision+1,updated_at=clock_timestamp(),updated_by=$12 WHERE installation_id=$1 AND combo_id=$2 AND id=$3 RETURNING *',
-    [installationId,id,itemId,data.amountMinor,data.rateBps,data.minQuantity,data.maxQuantity,data.effectiveFrom,data.effectiveTo,data.externalRuleCode,data.isActive,actorId],
+    'UPDATE shared.product_combo_price_items SET amount_minor=$4,rate_bps=$5,min_quantity=$6,max_quantity=$7,effective_from=$8,effective_to=$9,external_rule_code=$10,note=$11,source_metadata=$12,is_active=$13,revision=revision+1,updated_at=clock_timestamp(),updated_by=$14 WHERE installation_id=$1 AND combo_id=$2 AND id=$3 RETURNING *',
+    [installationId,id,itemId,data.amountMinor,data.rateBps,data.minQuantity,data.maxQuantity,data.effectiveFrom,data.effectiveTo,data.externalRuleCode,data.note,data.sourceMetadata??{},data.isActive,actorId],
   )).rows[0];
 }
