@@ -157,8 +157,24 @@ test('tạo combo từ SKU thực, xem giá tham chiếu, lưu giá nền và m�
   await modal.getByRole('textbox',{name:'Số lượng '+sku,exact:true}).fill('5');
   await modal.getByRole('button',{name:'Xem giá tham chiếu',exact:true}).click();
   await expect(modal.getByText(/Tổng tham chiếu: 50\.000/)).toBeVisible();
+  // Simulate a lost successful response after the real server mutation.
+  const creationKeys: string[] = [];
+  await page.route('**/api/products/combos', async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    creationKeys.push(route.request().headers()['idempotency-key'] ?? '');
+    if (creationKeys.length === 1) {
+      const response = await route.fetch();
+      expect(response.status()).toBe(201);
+      await route.abort('failed');
+    } else await route.continue();
+  });
+  await modal.getByTestId('save-combo').click();
+  await expect(modal.getByRole('alert')).toContainText('Mất kết nối tới Công Ty');
   await modal.getByTestId('save-combo').click();
   await expect(modal.getByText('Đã lưu thông tin combo. Chọn chính sách giá để cấu hình giá bán.')).toBeVisible();
+  expect(creationKeys).toHaveLength(2);
+  expect(creationKeys[0]).toMatch(/^[A-Za-z0-9._-]+$/);
+  expect(creationKeys[1]).toBe(creationKeys[0]);
   await modal.getByRole('button',{name:'Chính sách giá',exact:true}).click();
   await modal.getByTestId('combo-price-list').selectOption(list.id);
   await modal.getByTestId('combo-price-value').fill('4190000');
@@ -191,4 +207,11 @@ test('tạo combo từ SKU thực, xem giá tham chiếu, lưu giá nền và m�
   const ordinary = await request.get('/api/products?search='+comboCode);
   expect(ordinary.ok()).toBeTruthy();
   expect((await ordinary.json()).data).toHaveLength(0);
+});
+
+
+test('không mở combo trên frontend chưa bật môi trường thử nghiệm', async ({ request }) => {
+  const response = await request.get('http://127.0.0.1:3005/api/products/combos');
+  expect(response.status()).toBe(404);
+  expect((await response.json()).error.code).toBe('COMBO_PREVIEW_DISABLED');
 });

@@ -19,6 +19,8 @@ type Definition = { sku: string; name: string; barcode: string; unitId: string; 
 type RuleForm = { priceListId: string; adjustmentType: PriceAdjustmentType; value: string; min: string; max: string; from: string; to: string; isActive: boolean };
 const blankDefinition = (): Definition => ({ sku:'', name:'', barcode:'', unitId:'', taxBasis:'', isActive:false, components:[] });
 const blankRule = (priceListId = ''): RuleForm => ({ priceListId, adjustmentType:'FIXED_PRICE', value:'', min:'0', max:'', from:'', to:'', isActive:true });
+const displayQuantity = (value: string) => value.includes('.') ? value.replace(/0+$/,'').replace(/\.$/,'') : value;
+const displayComponents = (rows: ComboComponent[] | undefined) => (rows ?? []).map(row=>({...row,quantityPerBundle:displayQuantity(row.quantityPerBundle)}));
 const money = (value: string) => new Intl.NumberFormat('vi-VN').format(BigInt(value)) + ' ₫';
 const whole = (value: string) => /^(?:0|[1-9]\d*)$/.test(value);
 const positiveQuantity = (value: string) => /^\d{1,14}(?:\.\d{1,6})?$/.test(value) && /[1-9]/.test(value);
@@ -28,9 +30,11 @@ const fromVnTime = (value: string) => value ? (value.length === 16 ? value + ':0
 const percentValue = (bps: number | null) => bps === null ? '' : String(bps / 100);
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, { cache:'no-store', ...init });
-  const payload = await response.json().catch(() => ({})) as { data?: T; error?: { message?: string } };
-  if (!response.ok || !Object.hasOwn(payload,'data')) throw new Error(payload.error?.message || 'Không thể tải hoặc lưu dữ liệu combo');
+  let response: Response;
+  try { response = await fetch(url, { cache:'no-store', ...init }); }
+  catch { throw new Error('Mất kết nối tới Công Ty. Thử lại cùng thao tác, không tạo yêu cầu mới.'); }
+  const payload = await response.json().catch(() => null) as { data?: T; error?: { message?: string } } | null;
+  if (!response.ok || !payload || !Object.hasOwn(payload,'data')) throw new Error(payload?.error?.message || 'Không thể tải hoặc lưu dữ liệu combo');
   return payload.data as T;
 }
 async function priceLists(): Promise<PriceList[]> {
@@ -108,7 +112,7 @@ export default function ProductComboWorkspace({ mode, units, onClose }: {
   async function openDefinition(id: string) {
     const combo = await json<ProductCombo>(PATH + '/' + id);
     setSelected(combo);
-    setForm({ sku:combo.sku, name:combo.name, barcode:combo.barcode ?? '', unitId:combo.unitId, taxBasis:combo.taxBasis, isActive:combo.isActive, components:combo.components ?? [] });
+    setForm({ sku:combo.sku, name:combo.name, barcode:combo.barcode ?? '', unitId:combo.unitId, taxBasis:combo.taxBasis, isActive:combo.isActive, components:displayComponents(combo.components) });
     setOptions([]); setSearchedComponents(false); setComponentTerm(''); clearReference(); setScreen('definition');
   }
   async function loadOptions() {
@@ -149,7 +153,7 @@ export default function ProductComboWorkspace({ mode, units, onClose }: {
     };
     const saved = await mutate<ProductCombo>(selected ? PATH+'/'+selected.id : PATH, selected?'PATCH':'POST',payload);
     setSelected(saved);
-    setForm({ sku:saved.sku,name:saved.name,barcode:saved.barcode??'',unitId:saved.unitId,taxBasis:saved.taxBasis,isActive:saved.isActive,components:saved.components??[] });
+    setForm({ sku:saved.sku,name:saved.name,barcode:saved.barcode??'',unitId:saved.unitId,taxBasis:saved.taxBasis,isActive:saved.isActive,components:displayComponents(saved.components) });
     setNotice('Đã lưu thông tin combo. Chọn chính sách giá để cấu hình giá bán.');
   }
   async function stopCombo(combo: ProductCombo) {
@@ -245,7 +249,7 @@ export default function ProductComboWorkspace({ mode, units, onClose }: {
       {screen==='prices'?<>
         <p>Giá nền chung áp dụng cho mọi kênh và khách nếu không có quy tắc riêng. Phạm vi, ưu tiên và cách cộng dồn lấy từ bảng giá hiện có của Công Ty.</p>
         <div className={styles.tableWrapper}><table className={layout.table}><thead><tr><th>Bảng giá</th><th>Chính sách</th><th>Mức giá</th><th>Số bộ</th><th>Hiệu lực (giờ VN)</th><th>Trạng thái</th><th></th></tr></thead><tbody>
-          {rules.map(row=><tr key={row.id}><td>{lists.find(list=>list.id===row.priceListId)?.name??'Bảng giá không còn hiển thị'}</td><td>{ADJUSTMENTS[row.adjustmentType]}</td><td>{isPercent(row.adjustmentType)?percentValue(row.rateBps)+'%':row.amountMinor===null?'—':money(row.amountMinor)}</td><td>{row.minQuantity} đến trước {row.maxQuantity??'không giới hạn'}</td><td>{toVnTime(row.effectiveFrom).replace('T',' ')||'Không giới hạn'} — {toVnTime(row.effectiveTo).replace('T',' ')||'Không giới hạn'}</td><td>{row.isActive?'Đang áp dụng':'Ngừng áp dụng'}</td><td><button type="button" className={styles.secondaryButton} disabled={busy} onClick={()=>editRule(row)}>Sửa</button></td></tr>)}
+          {rules.map(row=><tr key={row.id}><td>{lists.find(list=>list.id===row.priceListId)?.name??'Bảng giá không còn hiển thị'}</td><td>{ADJUSTMENTS[row.adjustmentType]}</td><td>{isPercent(row.adjustmentType)?percentValue(row.rateBps)+'%':row.amountMinor===null?'—':money(row.amountMinor)}</td><td>Từ {displayQuantity(row.minQuantity)}{row.maxQuantity===null?' (không giới hạn)': ' đến trước '+displayQuantity(row.maxQuantity)}</td><td>{toVnTime(row.effectiveFrom).replace('T',' ')||'Không giới hạn'} — {toVnTime(row.effectiveTo).replace('T',' ')||'Không giới hạn'}</td><td>{row.isActive?'Đang áp dụng':'Ngừng áp dụng'}</td><td><button type="button" className={styles.secondaryButton} disabled={busy} onClick={()=>editRule(row)}>Sửa</button></td></tr>)}
           {!rules.length?<tr><td colSpan={7}>Chưa có chính sách giá</td></tr>:null}
         </tbody></table></div>
         <fieldset disabled={busy} className={layout.section}><legend>{editingRule?'Sửa chính sách giá':'Thêm chính sách giá'}</legend><div className={styles.formGrid}>
