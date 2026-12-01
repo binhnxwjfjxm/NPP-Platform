@@ -176,11 +176,48 @@ test('Product unit import — reviewed rows are repeatable and blocking rows rej
       blockingReview: [],
     };
 
-    const first = await productUnitService.importProductUnits(pool, {
-      installationId: config.installationId,
-      payload: { rows: [row] },
-      createdBy: 'test:import',
-    });
+    // Reproduce the production transaction boundary. Verify that the
+    // installation gate is held before the importer even reads the catalog,
+    // not just acquired eventually by the barcode INSERT trigger.
+    const writer = await pool.connect();
+    let first;
+    let queries = 0;
+    try {
+      await writer.query('BEGIN');
+      const tracked = {
+        async query(sql, params) {
+          if (queries++ === 0) {
+            assert.equal(sql, 'SELECT shared.lock_combo_catalog_writes($1)');
+            assert.deepEqual(params, [config.installationId]);
+            const result = await writer.query(sql, params);
+            const observer = await pool.connect();
+            try {
+              await observer.query('BEGIN');
+              const gate = await observer.query(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended('npp:combo-catalog:' || $1::text, 0)) AS acquired",
+                [config.installationId],
+              );
+              assert.equal(gate.rows[0].acquired, false);
+            } finally {
+              try { await observer.query('ROLLBACK'); } finally { observer.release(); }
+            }
+            return result;
+          }
+          return writer.query(sql, params);
+        },
+      };
+      first = await productUnitService.importProductUnits(tracked, {
+        installationId: config.installationId,
+        payload: { rows: [row] },
+        createdBy: 'test:import',
+      });
+      assert.ok(queries > 1);
+      assert.ok(first.ok, first.message);
+      await writer.query('COMMIT');
+    } catch (error) {
+      await writer.query('ROLLBACK');
+      throw error;
+    } finally { writer.release(); }
     assert.ok(first.ok, first.message);
     assert.deepEqual(first.import, { rows: 1, unitsCreated: 2, variantsAssigned: 2, barcodesCreated: 1, barcodesReused: 0 });
 

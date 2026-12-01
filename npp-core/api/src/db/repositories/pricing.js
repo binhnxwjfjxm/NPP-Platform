@@ -342,7 +342,15 @@ export async function getCustomerGroupForPricing(client, { installationId, custo
   return result.rows[0] ?? null;
 }
 
-export async function getResolutionCandidates(client, {
+export async function getResolutionCandidates(client, args) {
+  return getTargetResolutionCandidates(client, args, 'SKU');
+}
+
+export async function getComboResolutionCandidates(client, { comboId, ...args }) {
+  return getTargetResolutionCandidates(client, { ...args, variantId: comboId }, 'COMBO');
+}
+
+async function getTargetResolutionCandidates(client, {
   installationId,
   variantId,
   currencyCode,
@@ -351,7 +359,11 @@ export async function getResolutionCandidates(client, {
   channelId,
   customerGroupId,
   customerId,
-}) {
+}, targetKind) {
+  // Only these server-side constants may select a table/column. Scope and
+  // priority SQL are identical for ordinary SKU and combo items.
+  const table = targetKind === 'COMBO' ? 'shared.product_combo_price_items' : 'shared.price_list_items';
+  const targetPredicate = targetKind === 'COMBO' ? 'pi.combo_id = $2' : 'pi.variant_id = $2';
   const result = await client.query(
     `SELECT
        pi.id AS item_id, pi.adjustment_type, pi.amount_minor, pi.rate_bps,
@@ -359,11 +371,11 @@ export async function getResolutionCandidates(client, {
        pl.id AS price_list_id, pl.code AS price_list_code, pl.name AS price_list_name,
        pl.list_type, pl.priority, pl.stacking_mode, pl.stop_processing,
        pl.channel_id, pl.customer_group_id, pl.customer_id
-     FROM shared.price_list_items pi
+     FROM ${table} pi
      JOIN shared.price_lists pl
        ON pl.installation_id = pi.installation_id AND pl.id = pi.price_list_id
      WHERE pi.installation_id = $1
-       AND pi.variant_id = $2
+       AND ${targetPredicate}
        AND pl.currency_code = $3
        AND pl.is_active = true
        AND pi.is_active = true

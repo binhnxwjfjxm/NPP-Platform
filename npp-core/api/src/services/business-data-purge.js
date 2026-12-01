@@ -6,7 +6,16 @@ const DELETE_BACKUP_MAX_AGE_MS = 60 * 60 * 1000;
 const DOMAIN_SCHEMAS = Object.freeze(['sales', 'purchasing', 'inventory', 'accounting', 'reporting', 'logistics', 'mcp']);
 const MCP_PROTECTED_TABLES = new Set(['mcp_report_setting_groups', 'mcp_report_settings']);
 const OPERATIONS_PRESERVED_TABLES = new Set(['inventory.product_tracking_policies']);
+// Combo catalog data follows existing product/full purge targets.
+const COMBO_SHARED_TABLES = Object.freeze([
+  'product_combos',
+  'product_combo_revisions',
+  'product_combo_components',
+  'product_combo_price_items',
+  'combo_catalog_identifiers',
+]);
 const BUSINESS_SHARED_TABLES = new Set([
+  ...COMBO_SHARED_TABLES,
   'customer_groups',
   'customers',
   'customer_addresses',
@@ -32,6 +41,7 @@ const BUSINESS_SHARED_TABLES = new Set([
 const CUSTOMER_SHARED_ROOTS = new Set(['customer_groups', 'customers', 'customer_addresses', 'customer_media']);
 const SUPPLIER_SHARED_ROOTS = new Set(['suppliers', 'supplier_contacts', 'supplier_addresses', 'supplier_payment_terms']);
 const PRODUCT_SHARED_ROOTS = new Set([
+  ...COMBO_SHARED_TABLES,
   'product_categories', 'product_brands', 'products', 'product_variants', 'product_barcodes', 'price_lists', 'price_list_items',
   'price_list_channels', 'price_list_customer_groups',
 ]);
@@ -107,7 +117,11 @@ async function loadCatalog(client) {
     SELECT child_ns.nspname AS child_schema,
            child.relname AS child_table,
            parent_ns.nspname AS parent_schema,
-           parent.relname AS parent_table
+           parent.relname AS parent_table,
+           fk.conname AS constraint_name,
+           fk.condeferrable AS is_deferrable,
+           fk.condeferred AS initially_deferred,
+           fk.confdeltype AS delete_action
     FROM pg_constraint fk
     JOIN pg_class child ON child.oid = fk.conrelid
     JOIN pg_namespace child_ns ON child_ns.oid = child.relnamespace
@@ -200,6 +214,18 @@ function expandDependentTables(catalog, roots) {
   return selected;
 }
 
+// Only this exact initially-deferred NO ACTION pointer is excluded from
+// sorting. Dependency discovery still includes both tables, revision
+// ownership remains RESTRICT, and PostgreSQL checks the FK at commit.
+function isDeferredComboRevisionPointer(fk, parent, child) {
+  return parent === 'shared.product_combo_revisions'
+    && child === 'shared.product_combos'
+    && fk.constraint_name === 'product_combo_current_revision_fk'
+    && fk.is_deferrable === true
+    && fk.initially_deferred === true
+    && fk.delete_action === 'a';
+}
+
 function deletionOrder(catalog, selected) {
   const remaining = new Set(selected);
   const childrenByParent = new Map();
@@ -207,6 +233,7 @@ function deletionOrder(catalog, selected) {
     const parent = tableKey(fk.parent_schema, fk.parent_table);
     const child = tableKey(fk.child_schema, fk.child_table);
     if (parent === child || !remaining.has(parent) || !remaining.has(child)) continue;
+    if (isDeferredComboRevisionPointer(fk, parent, child)) continue;
     if (!childrenByParent.has(parent)) childrenByParent.set(parent, new Set());
     childrenByParent.get(parent).add(child);
   }

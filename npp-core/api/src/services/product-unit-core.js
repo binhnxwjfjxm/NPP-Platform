@@ -1,3 +1,4 @@
+import { lockComboCatalogWrites } from '../db/repositories/combo-catalog-lock.js';
 import * as unitRepo from '../db/repositories/units.js';
 import * as productRepo from '../db/repositories/products.js';
 import * as variantRepo from '../db/repositories/product-variants.js';
@@ -293,6 +294,7 @@ export async function listBarcodes(client, { installationId, productId, variantI
 }
 
 export async function createBarcode(client, { installationId, productId, variantId, payload, createdBy }) {
+  await lockComboCatalogWrites(client, installationId);
   const resolved = await resolveProductVariant(client, { installationId, productId, variantId, forUpdate: true });
   if (!resolved.ok) return resolved;
   const validation = validateBarcodeInput(payload);
@@ -431,6 +433,11 @@ export async function importProductUnits(client, { installationId, payload, crea
       seenBarcodes.add(barcode);
     }
   }
+
+  // Match all other identifier-claiming catalog writes. The standalone
+  // unit import assigns variants before adding barcodes, so acquire the
+  // installation gate before any catalog lookup or row lock.
+  await lockComboCatalogWrites(client, installationId);
 
   let unitsCreated = 0;
   let variantsAssigned = 0;

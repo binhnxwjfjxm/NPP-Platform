@@ -1,3 +1,4 @@
+import { lockComboCatalogWrites } from '../db/repositories/combo-catalog-lock.js';
 import * as fileOperationService from './file-operations.js';
 import * as productUnitService from './product-unit.js';
 import * as inventoryLotService from './inventory-lots.js';
@@ -445,6 +446,9 @@ export async function exportProductOnboardingRows(client, { requestContext, form
 
 export async function importProductOnboardingRows(client, { requestContext, payload }) {
   try {
+    // Onboarding can update existing variants before the shared import.
+    // Take the same lock at the outermost transactional boundary first.
+    await lockComboCatalogWrites(client, requestContext.installationId);
     const expanded = await expandIncrementalProductPayload(client, requestContext.installationId, payload);
     if (!expanded.ok) return expanded;
 
