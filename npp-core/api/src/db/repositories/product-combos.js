@@ -40,7 +40,7 @@ export async function searchPhysicalComponents(client, { installationId, search,
     ' AND u.is_active AND v.conversion_to_base > 0 AND base.base_count=1' +
     ' AND base.base_variant_id IS NOT NULL AND base.base_unit_active AND base.base_conversion=1' +
     " AND ($2='' OR strpos(lower(concat_ws(' ', v.sku, v.name, p.code, p.name)), lower($2))>0" +
-    " OR EXISTS (SELECT 1 FROM shared.product_variant_barcodes pb WHERE pb.installation_id=v.installation_id AND pb.variant_id=v.id AND pb.is_active AND strpos(lower(pb.normalized_barcode),lower($2))>0))" +
+    " OR EXISTS (SELECT 1 FROM shared.product_barcodes pb WHERE pb.installation_id=v.installation_id AND pb.variant_id=v.id AND pb.is_active AND strpos(lower(pb.normalized_barcode),lower($2))>0))" +
     ' ORDER BY v.sku,v.id LIMIT $3 OFFSET $4',
     [installationId, search, limit, offset],
   )).rows;

@@ -124,6 +124,9 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     const eligibleIds=componentSearch.json.data.map(row=>row.variantId);
     for (const id of [f.pack,f.base,f.tea]) assert.ok(eligibleIds.includes(id));
     assert.equal((await request('/components?limit=0','GET')).status,400);
+    const exactComponent=await request('/components?search=MILK-CT','GET');
+    assert.equal(exactComponent.status,200);
+    assert.deepEqual(exactComponent.json.data.map(row=>row.variantId),[f.pack]);
     const ids=[];
     for(const [i,price] of ['4190000','4290000','7090000'].entries()){
       const payload=definition(f,'COMBO'+(i+1)),key='create-'+randomUUID();

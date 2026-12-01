@@ -623,13 +623,11 @@ export default function ProductWorkspace({
           <section>
             <div className={styles.sectionHeader}>
               <div><h2>Sản phẩm</h2><p>{products.length} sản phẩm · {products.filter((item) => item.is_orderable).length} có thể đặt hàng</p></div>
-              <div className={styles.rowActions}>
-                {comboPreviewEnabled ? <>
-                  <button type="button" className={styles.secondaryButton} onClick={() => setComboMode('list')} data-testid="list-combos-button">Danh sách combo</button>
-                  <button type="button" className={styles.primaryButton} onClick={() => setComboMode('create')} data-testid="add-combo-button">Thêm combo</button>
-                </> : null}
+              {comboPreviewEnabled ? <div className={styles.rowActions}>
+                <button type="button" className={styles.secondaryButton} onClick={() => setComboMode('list')} data-testid="list-combos-button">Danh sách combo</button>
+                <button type="button" className={styles.primaryButton} onClick={() => setComboMode('create')} data-testid="add-combo-button">Thêm combo</button>
                 <button type="button" className={styles.primaryButton} onClick={openProductCreate} data-testid="add-product-button">Thêm sản phẩm</button>
-              </div>
+              </div> : <button type="button" className={styles.primaryButton} onClick={openProductCreate} data-testid="add-product-button">Thêm sản phẩm</button>}
             </div>
 
             <div className={styles.filters}>

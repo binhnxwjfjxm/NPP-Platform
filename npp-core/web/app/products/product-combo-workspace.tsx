@@ -24,7 +24,7 @@ const whole = (value: string) => /^(?:0|[1-9]\d*)$/.test(value);
 const positiveQuantity = (value: string) => /^\d{1,14}(?:\.\d{1,6})?$/.test(value) && /[1-9]/.test(value);
 const isPercent = (kind: PriceAdjustmentType) => kind.startsWith('PERCENT_');
 const toVnTime = (value: string | null) => value ? new Date(Date.parse(value) + 7 * 3600000).toISOString().slice(0,19) : '';
-const fromVnTime = (value: string) => value ? value + '+07:00' : null;
+const fromVnTime = (value: string) => value ? (value.length === 16 ? value + ':00' : value) + '+07:00' : null;
 const percentValue = (bps: number | null) => bps === null ? '' : String(bps / 100);
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
@@ -55,6 +55,7 @@ export default function ProductComboWorkspace({ mode, units, onClose }: {
   const [form, setForm] = useState<Definition>(blankDefinition);
   const [componentTerm, setComponentTerm] = useState('');
   const [options, setOptions] = useState<ComboComponentOption[]>([]);
+  const [searchedComponents, setSearchedComponents] = useState(false);
   const [reference, setReference] = useState<Record<string, PricingResolution>>({});
   const [referenceAt, setReferenceAt] = useState('');
   const [lists, setLists] = useState<PriceList[]>([]);
@@ -89,7 +90,7 @@ export default function ProductComboWorkspace({ mode, units, onClose }: {
   }
   function clearReference() { setReference({}); setReferenceAt(''); }
   function startCreate() {
-    setSelected(null); setForm(blankDefinition()); setOptions([]); setComponentTerm(''); clearReference(); setScreen('definition');
+    setSelected(null); setForm(blankDefinition()); setOptions([]); setSearchedComponents(false); setComponentTerm(''); clearReference(); setScreen('definition');
   }
   async function loadRows(term: string, nextOffset: number) {
     const data = await json<ProductCombo[]>(PATH + '?' + new URLSearchParams({ search:term, limit:String(PAGE_SIZE), offset:String(nextOffset) }));
@@ -108,10 +109,11 @@ export default function ProductComboWorkspace({ mode, units, onClose }: {
     const combo = await json<ProductCombo>(PATH + '/' + id);
     setSelected(combo);
     setForm({ sku:combo.sku, name:combo.name, barcode:combo.barcode ?? '', unitId:combo.unitId, taxBasis:combo.taxBasis, isActive:combo.isActive, components:combo.components ?? [] });
-    setOptions([]); setComponentTerm(''); clearReference(); setScreen('definition');
+    setOptions([]); setSearchedComponents(false); setComponentTerm(''); clearReference(); setScreen('definition');
   }
   async function loadOptions() {
     setOptions(await json<ComboComponentOption[]>(PATH + '/components?' + new URLSearchParams({ search:componentTerm.trim(), limit:'50' })));
+    setSearchedComponents(true);
   }
   function addComponent(row: ComboComponentOption) {
     if (form.components.some(item => item.variantId === row.variantId) || form.components.length >= 50) return;
@@ -227,7 +229,9 @@ export default function ProductComboWorkspace({ mode, units, onClose }: {
           </div>
         </fieldset>
         <fieldset disabled={busy} className={layout.section}><legend>Thành phần trong một bộ</legend>
-          <form className={layout.actions} onSubmit={event=>{event.preventDefault();void run(loadOptions);}}><label>Tìm mã hàng, tên hoặc mã vạch<input type="search" data-testid="combo-component-search" value={componentTerm} maxLength={256} onChange={event=>setComponentTerm(event.target.value)} /></label><button type="submit" className={styles.secondaryButton}>Tìm hàng</button></form>
+          <form className={layout.actions} onSubmit={event=>{event.preventDefault();void run(loadOptions);}}><label>Tìm mã hàng, tên hoặc mã vạch<input type="search" data-testid="combo-component-search" value={componentTerm} maxLength={256} onChange={event=>{setComponentTerm(event.target.value);setOptions([]);setSearchedComponents(false);}} /></label><button type="submit" className={styles.secondaryButton}>Tìm hàng</button></form>
+          {searchedComponents && options.length===0?<p>Không tìm thấy hàng phù hợp.</p>:null}
+          {options.length===50?<small>Đang hiển thị 50 kết quả đầu. Nhập mã hàng hoặc tên cụ thể hơn để tìm tiếp.</small>:null}
           {options.length?<div className={layout.options}>{options.map(row=><button key={row.variantId} type="button" disabled={form.components.some(item=>item.variantId===row.variantId)||form.components.length>=50} className={styles.secondaryButton} onClick={()=>addComponent(row)}>{row.sku} — {row.name} ({row.unitName})</button>)}</div>:null}
           <div className={styles.tableWrapper}><table className={layout.table}><thead><tr><th>Mã / Tên hàng</th><th>ĐVT</th><th>SL / bộ</th><th>Giá tham chiếu</th><th>Thành tiền</th><th></th></tr></thead><tbody>
             {form.components.map(row=><tr key={row.variantId}><td>{row.sku}<br />{row.name}</td><td>{row.unitName}</td><td><input aria-label={'Số lượng '+row.sku} inputMode="decimal" value={row.quantityPerBundle} onChange={event=>changeQuantity(row.variantId,event.target.value)} /></td><td>{reference[row.variantId]?money(reference[row.variantId].finalUnitPriceMinor):'—'}</td><td>{reference[row.variantId]?money(reference[row.variantId].lineTotalMinor):'—'}</td><td><button type="button" className={styles.secondaryButton} aria-label={'Bỏ '+row.sku} onClick={()=>{setForm(current=>({...current,components:current.components.filter(item=>item.variantId!==row.variantId)}));clearReference();}}>Bỏ</button></td></tr>)}
