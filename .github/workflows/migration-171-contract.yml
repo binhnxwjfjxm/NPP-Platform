@@ -1,0 +1,78 @@
+name: Migration 171 transaction contract
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/vps-production-migration-171-manual.yml"
+      - ".github/workflows/migration-171-contract.yml"
+      - "npp-core/api/scripts/vps-production-migrate-product-combo-171.sh"
+      - "database/migrations/shared/171_product_combo_foundation.sql"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/vps-production-migration-171-manual.yml"
+      - ".github/workflows/migration-171-contract.yml"
+      - "npp-core/api/scripts/vps-production-migrate-product-combo-171.sh"
+      - "database/migrations/shared/171_product_combo_foundation.sql"
+
+permissions:
+  contents: read
+
+jobs:
+  transaction-contract:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test_npp_171
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test_npp_171
+      PGPASSWORD: postgres
+      NODE_ENV: test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 20
+      - run: npm ci
+      - name: Migrate disposable PostgreSQL through 170
+        run: |
+          set -euo pipefail
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'CREATE ROLE npp_company_runtime; CREATE ROLE mcp_runtime;'
+          node --input-type=module <<'NODE'
+          import { Pool } from 'pg';
+          import { CORE_API_MIGRATIONS, runMigrations } from './npp-core/api/src/migrations/index.js';
+          const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+          try {
+            const migrations = CORE_API_MIGRATIONS.filter(m => m.id !== '171_product_combo_foundation');
+            await runMigrations(pool, migrations);
+          } finally { await pool.end(); }
+          NODE
+      - name: Run exact transaction and verify idempotence
+        run: |
+          set -euo pipefail
+          bash -n npp-core/api/scripts/vps-production-migrate-product-combo-171.sh
+          bash npp-core/api/scripts/vps-production-migrate-product-combo-171.sh --emit-transaction database/migrations/shared/171_product_combo_foundation.sql > /tmp/migration-171.sql
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-171.sql
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-171.sql
+          test "$(psql "$DATABASE_URL" -XAt -c "SELECT count(*) FROM shared.schema_migrations WHERE id='171_product_combo_foundation'")" = 1
+      - name: Missing runtime privilege must fail closed
+        run: |
+          set -euo pipefail
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'REVOKE INSERT ON shared.combo_catalog_identifiers FROM npp_company_runtime'
+          if psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-171.sql; then
+            echo 'Migration incorrectly accepted missing runtime privilege'
+            exit 1
+          fi
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'GRANT INSERT ON shared.combo_catalog_identifiers TO npp_company_runtime'
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-171.sql
