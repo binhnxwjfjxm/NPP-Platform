@@ -103,9 +103,14 @@ jobs:
         run: |
           set -euo pipefail
           expected="$(sha256sum npp-core/api/src/db/repositories/combo-catalog-lock.js | awk '{print $1}')"
+          helper_hash="$(sha256sum npp-core/api/scripts/verify-migration-171-company-runtime.mjs | awk '{print $1}')"
+          db_addresses="$(ssh -i "$RUNNER_TEMP/db.key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/db.known" "$VPS_SSH_USER@$VPS_DB_HOST" \
+            "ip -o -4 addr show scope global | awk '{print \$4}' | cut -d/ -f1 | paste -sd, -")"
+          [[ "$db_addresses" =~ ^[0-9.]+(,[0-9.]+)*$ ]]
           ssh -i "$RUNNER_TEMP/company.key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$RUNNER_TEMP/company.known" "$VPS_SSH_USER@$VPS_COMPANY_HOST" \
-            "bash -s -- '$SOURCE_SHA' '$expected'" <<'REMOTE'
+            "bash -s -- '$SOURCE_SHA' '$expected' '$helper_hash' '$db_addresses'" <<'REMOTE'
           set -euo pipefail
           active="$(readlink -f /srv/npp/company/current)"
           test "$active" = "/srv/npp/company/releases/$1"
@@ -115,9 +120,25 @@ jobs:
           test "$pid" -gt 0
           test "$(sudo -n readlink -f "/proc/$pid/cwd")" = "$active"
           test "$(sudo -n sha256sum "$active/npp-core/api/src/db/repositories/combo-catalog-lock.js" | awk '{print $1}')" = "$2"
-          sudo -n grep -q 'npp_company_runtime' /etc/npp/company.env
-          sudo -n grep -q '/npp_production' /etc/npp/company.env
-          port="$(sudo -n awk -F= '/^PORT=/{sub(/^PORT=/,""); gsub(/["\047]/,""); print; exit}' /etc/npp/company.env)"
+          test "$(sudo -n sha256sum "$active/npp-core/api/scripts/verify-migration-171-company-runtime.mjs" | awk '{print $1}')" = "$3"
+          # Inspect the actual Node server process in the systemd service cgroup.
+          group="$(systemctl show -p ControlGroup --value "$service")"
+          [[ "$group" = /* ]]
+          test -s "/sys/fs/cgroup$group/cgroup.procs" || test -r "/sys/fs/cgroup$group/cgroup.procs"
+          app_pids=()
+          while read -r candidate; do
+            [[ "$candidate" =~ ^[0-9]+$ ]] || exit 1
+            cwd="$(sudo -n readlink -f "/proc/$candidate/cwd" 2>/dev/null || true)"
+            [[ "$cwd" = "$active/npp-core/api" ]] || continue
+            if sudo -n cat "/proc/$candidate/cmdline" | tr '\0' '\n' | grep -Fx 'src/customer-portal-server.js' >/dev/null; then
+              app_pids+=("$candidate")
+            fi
+          done < "/sys/fs/cgroup$group/cgroup.procs"
+          test "${#app_pids[@]}" = 1
+          IFS=, read -r -a addresses <<< "$4"
+          port="$(sudo -n cat "/proc/${app_pids[0]}/environ" | sudo -n -u npp-company node \
+            "$active/npp-core/api/scripts/verify-migration-171-company-runtime.mjs" "${addresses[@]}")"
+          echo 'COMPANY_RUNTIME_DATABASE_IDENTITY=PASS'
           [[ "$port" =~ ^[0-9]+$ ]]
           for path in /health/live /health/ready; do
             curl -fsS --max-time 10 -o /dev/null "http://127.0.0.1:$port$path"

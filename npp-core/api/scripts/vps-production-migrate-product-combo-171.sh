@@ -20,6 +20,17 @@ BEGIN
      OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mcp_runtime') THEN
     RAISE EXCEPTION 'Expected production runtime roles missing';
   END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_roles WHERE rolname = 'npp_company_runtime' AND rolcanlogin
+  ) OR EXISTS (
+    SELECT 1 FROM pg_roles AS r
+    WHERE (r.rolname = 'npp_company_runtime'
+           OR pg_has_role('npp_company_runtime', r.oid, 'MEMBER'))
+      AND (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+           OR r.rolcreatedb OR r.rolreplication OR left(r.rolname, 3) = 'pg_')
+  ) THEN
+    RAISE EXCEPTION 'Company runtime role is elevated or cannot login';
+  END IF;
 END
 $check$;
 CREATE TEMP VIEW migration_171_protected AS
