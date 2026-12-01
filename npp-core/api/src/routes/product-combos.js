@@ -89,7 +89,8 @@ export async function handleProductComboRoutes(req,res,options) {
   }
   const context=options.createContext({config:options.config,principal:auth.principal,requestId:options.requestId,receivedAt:options.receivedAt});
   const id=match?.[1],sub=match?.[2],itemId=match?.[3];
-  const valid=match && ((!id&&['GET','POST'].includes(method)) || (id&&!sub&&['GET','PATCH'].includes(method)) ||
+  const componentSearch=id==='components' && !sub;
+  const valid=match && (!componentSearch || method==='GET') && ((!id&&['GET','POST'].includes(method)) || (id&&!sub&&['GET','PATCH'].includes(method)) ||
     (id&&sub==='preview'&&!itemId&&method==='POST') ||
     (id&&sub==='prices'&&((!itemId&&['GET','POST'].includes(method))||(itemId&&method==='PATCH'))));
   if(!valid){sendError(res,error('METHOD_NOT_ALLOWED','Phương thức không được hỗ trợ',405),options.requestId,options.receivedAt);return true;}
@@ -111,6 +112,7 @@ export async function handleProductComboRoutes(req,res,options) {
       const result=await readOnly(options.getPool(),client=>{
         if(sub==='preview')return service.previewCombo(client,{requestContext:context,id,payload});
         if(sub==='prices')return service.listComboPriceItems(client,base);
+        if(componentSearch)return service.searchComboComponents(client,{...base,search:url.searchParams.get('search')??'',limit:Number(url.searchParams.get('limit')??30),offset:Number(url.searchParams.get('offset')??0)});
         if(id)return service.getCombo(client,base);
         return service.listCombos(client,{...base,search:url.searchParams.get('search')??'',limit:Number(url.searchParams.get('limit')??100),offset:Number(url.searchParams.get('offset')??0)});
       });

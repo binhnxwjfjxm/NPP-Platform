@@ -7,6 +7,7 @@ import {
   BusinessTableSequenceHeader,
 } from '../components/business-table-sequence';
 import Modal from '../components/modal';
+import ProductComboWorkspace from './product-combo-workspace';
 import ProductBulkUpdateWorkspace from './product-bulk-update-workspace';
 import ProductImageStatusIcon from './product-image-status-icon';
 import ProductQuickSetupWorkspace from './product-quick-setup-workspace';
@@ -34,6 +35,7 @@ type Props = {
   initialBrands: ProductBrand[];
   initialUnits: UnitOfMeasure[];
   initialError?: string | null;
+  comboPreviewEnabled?: boolean;
 };
 
 type Tab = 'products' | 'quick' | 'updates' | 'categories' | 'brands' | 'units';
@@ -160,8 +162,10 @@ export default function ProductWorkspace({
   initialBrands,
   initialUnits,
   initialError = null,
+  comboPreviewEnabled = false,
 }: Props) {
   const [tab, setTab] = useState<Tab>('products');
+  const [comboMode, setComboMode] = useState<'list' | 'create' | null>(null);
   const [products, setProducts] = useState(initialProducts);
   const [categories, setCategories] = useState(initialCategories);
   const [brands, setBrands] = useState(initialBrands);
@@ -619,7 +623,13 @@ export default function ProductWorkspace({
           <section>
             <div className={styles.sectionHeader}>
               <div><h2>Sản phẩm</h2><p>{products.length} sản phẩm · {products.filter((item) => item.is_orderable).length} có thể đặt hàng</p></div>
-              <button type="button" className={styles.primaryButton} onClick={openProductCreate} data-testid="add-product-button">Thêm sản phẩm</button>
+              <div className={styles.rowActions}>
+                {comboPreviewEnabled ? <>
+                  <button type="button" className={styles.secondaryButton} onClick={() => setComboMode('list')} data-testid="list-combos-button">Danh sách combo</button>
+                  <button type="button" className={styles.primaryButton} onClick={() => setComboMode('create')} data-testid="add-combo-button">Thêm combo</button>
+                </> : null}
+                <button type="button" className={styles.primaryButton} onClick={openProductCreate} data-testid="add-product-button">Thêm sản phẩm</button>
+              </div>
             </div>
 
             <div className={styles.filters}>
@@ -669,6 +679,8 @@ export default function ProductWorkspace({
         </section> : null}
 
         {tab === 'units' ? <ProductUnitWorkspace initialProducts={products} initialUnits={initialUnits} selection={unitSelection} /> : null}
+
+        {comboPreviewEnabled ? <ProductComboWorkspace mode={comboMode} units={initialUnits} onClose={() => setComboMode(null)} /> : null}
 
         <Modal open={showVariantManager} title={selectedProduct ? `Quản lý SKU — ${selectedProduct.code}` : 'Quản lý SKU'} description="Quản lý SKU, đơn vị tính, quy đổi và mã vạch của sản phẩm." onClose={closeVariantManager} testId="variant-panel" size="large">
           <div className={styles.sectionHeader}>

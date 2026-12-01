@@ -119,6 +119,11 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     assert.deepEqual(crossedImports.map(row=>row.status),[201,201],JSON.stringify(crossedImports));
     const imported=await pool.query("SELECT count(*)::int n FROM shared.products WHERE installation_id=$1 AND code IN ('IMPORT-CROSS-A','IMPORT-CROSS-B')",[installationId]);
     assert.equal(imported.rows[0].n,2);
+    const componentSearch=await request('/components?limit=200','GET');
+    assert.equal(componentSearch.status,200,JSON.stringify(componentSearch.json));
+    const eligibleIds=componentSearch.json.data.map(row=>row.variantId);
+    for (const id of [f.pack,f.base,f.tea]) assert.ok(eligibleIds.includes(id));
+    assert.equal((await request('/components?limit=0','GET')).status,400);
     const ids=[];
     for(const [i,price] of ['4190000','4290000','7090000'].entries()){
       const payload=definition(f,'COMBO'+(i+1)),key='create-'+randomUUID();

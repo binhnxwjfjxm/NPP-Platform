@@ -135,6 +135,17 @@ export async function listCombos(client, { installationId, search = '', limit = 
   if (typeof search !== 'string' || search.length > 256 || !Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isInteger(offset) || offset < 0 || offset > 1000000) return failure('INVALID_COMBO_QUERY', 'Bộ lọc combo không hợp lệ');
   return { ok: true, combos: (await repo.listCombos(client, { installationId, search, limit, offset })).map(mapCombo) };
 }
+export async function searchComboComponents(client, { installationId, search = '', limit = 30, offset = 0 }) {
+  if (typeof search !== 'string' || search.length > 256 || !Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isInteger(offset) || offset < 0 || offset > 1000000) {
+    return failure('INVALID_COMBO_QUERY','Bộ lọc thành phần combo không hợp lệ');
+  }
+  const rows = await repo.searchPhysicalComponents(client, { installationId, search:search.trim(), limit, offset });
+  return { ok:true, items:rows.map(row=>({
+    variantId:row.id, baseVariantId:row.base_variant_id, sku:row.sku, name:row.name,
+    unitId:row.unit_id, unitCode:row.unit_code, unitName:row.unit_name,
+    conversionToBase:String(row.conversion_to_base), allowsFractional:row.allows_fractional===true,
+  })) };
+}
 export async function getCombo(client, { installationId, id }) {
   if (!uuid(id)) return failure('COMBO_NOT_FOUND', 'Không tìm thấy combo');
   const combo = mapCombo(await repo.getCombo(client, { installationId, id }));
