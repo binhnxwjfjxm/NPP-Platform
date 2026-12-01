@@ -187,7 +187,7 @@ test('Product unit import — reviewed rows are repeatable and blocking rows rej
       const tracked = {
         async query(sql, params) {
           if (queries++ === 0) {
-            assert.equal(sql, 'SELECT shared.lock_combo_catalog_writes($1)');
+            assert.equal(sql, "SELECT pg_advisory_xact_lock(hashtextextended('npp:combo-catalog:' || $1::text, 0))");
             assert.deepEqual(params, [config.installationId]);
             const result = await writer.query(sql, params);
             const observer = await pool.connect();
