@@ -1,0 +1,192 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { loadConfig } from '../src/config.js';
+import { getPool, closePool } from '../src/db/pool.js';
+import { CORE_API_MIGRATIONS, runMigrations } from '../src/migrations/index.js';
+import { migrationVerifyWithAdapter } from '../src/migrations/cli.js';
+import { startServer } from '../src/server.js';
+import { PERMISSIONS } from '../src/access/permissions.js';
+import * as service from '../src/services/product-combos.js';
+import * as pricing from '../src/services/pricing.js';
+import { executeInventoryPost } from '../src/services/inventory-ledger.js';
+import { upsertInventoryTrackingPolicy } from '../src/services/inventory-lots.js';
+
+const ACTOR='test:combo';
+const BEFORE='2026-12-04T23:59:59+07:00';
+const START='2026-12-05T00:00:00+07:00';
+const END='2026-12-21T00:00:00+07:00';
+const DURING='2026-12-20T23:59:59+07:00';
+const context=(installationId,warehouseIds)=>({installationId,actorId:ACTOR,sourceApp:'npp-core-api',requestId:'combo-'+randomUUID(),receivedAt:START,
+  permissions:[PERMISSIONS.coreInventoryRead,PERMISSIONS.coreInventoryPost,PERMISSIONS.coreInventoryTrackingPolicyRead,PERMISSIONS.coreInventoryTrackingPolicyManage,PERMISSIONS.coreProductRead,PERMISSIONS.coreProductWrite,PERMISSIONS.corePriceRead,PERMISSIONS.corePriceWrite],
+  scopes:{warehouseIds,branchIds:[],territoryIds:[]}});
+
+async function seed(pool, installationId) {
+  const branchId=randomUUID(),warehouseId=randomUUID(),warehouse2Id=randomUUID(),locationId=randomUUID();
+  const each=randomUUID(),carton=randomUUID(),product=randomUUID(),teaProduct=randomUUID(),base=randomUUID(),pack=randomUUID(),tea=randomUUID();
+  const channel=randomUUID(),channel2=randomUUID(),customer=randomUUID(),priceList=randomUUID();
+  await pool.query('INSERT INTO shared.branches (id,installation_id,code,name,is_active,created_by,updated_by) VALUES ($1,$2,$3,$4,true,$5,$5)',[branchId,installationId,'BR','Branch',ACTOR]);
+  await pool.query("INSERT INTO shared.warehouses (id,installation_id,branch_id,code,name,warehouse_type,location_management_mode,is_active,created_by,updated_by) VALUES ($1,$3,$4,'WH1','Kho 1','main','MANAGED',true,$5,$5),($2,$3,$4,'WH2','Kho 2','distribution','UNMANAGED',true,$5,$5)",[warehouseId,warehouse2Id,installationId,branchId,ACTOR]);
+  await pool.query("INSERT INTO shared.warehouse_locations (id,installation_id,warehouse_id,code,name,location_type,is_active,created_by,updated_by) VALUES ($1,$2,$3,'LOC','Vị trí','storage',true,$4,$4)",[locationId,installationId,warehouseId,ACTOR]);
+  await pool.query("INSERT INTO shared.units_of_measure (id,installation_id,code,name,unit_kind,allows_fractional,is_active,created_by,updated_by) VALUES ($1,$3,'EA','Cái','COUNT',false,true,$4,$4),($2,$3,'CT','Thùng','PACKAGE',false,true,$4,$4)",[each,carton,installationId,ACTOR]);
+  await pool.query("INSERT INTO shared.products (id,installation_id,code,name,is_catalog_visible,is_orderable,is_inventory_managed,is_active,created_by,updated_by) VALUES ($1,$3,'MILK','Sữa',true,true,true,true,$4,$4),($2,$3,'TEA','Trà',true,true,true,true,$4,$4)",[product,teaProduct,installationId,ACTOR]);
+  await pool.query("INSERT INTO shared.product_variants (id,installation_id,product_id,sku,name,variant_kind,is_inventory_base,is_sellable,is_catalog_visible,is_active,unit_id,conversion_to_base,is_purchasable,created_by,updated_by) VALUES ($1,$4,$5,'MILK-EA','Sữa lẻ','BASE',true,true,true,true,$7,1,true,$9,$9),($2,$4,$5,'MILK-CT','Sữa thùng','CARTON',false,true,true,true,$8,12,true,$9,$9),($3,$4,$6,'TEA-EA','Trà','BASE',true,true,true,true,$7,1,true,$9,$9)",[base,pack,tea,installationId,product,teaProduct,each,carton,ACTOR]);
+  await pool.query("INSERT INTO shared.product_barcodes (id,installation_id,variant_id,barcode,normalized_barcode,barcode_type,is_active,created_by,updated_by) VALUES ($1,$2,$3,'TEST-BAR','TEST-BAR','INTERNAL',true,$4,$4)",[randomUUID(),installationId,base,ACTOR]);
+  await pool.query("INSERT INTO shared.sales_channels (id,installation_id,code,name,is_active,created_by,updated_by) VALUES ($1,$3,'CH1','Kênh 1',true,$4,$4),($2,$3,'CH2','Kênh 2',true,$4,$4)",[channel,channel2,installationId,ACTOR]);
+  await pool.query("INSERT INTO shared.customers (id,installation_id,code,name,payment_terms_days,credit_limit,is_active,created_by,updated_by) VALUES ($1,$2,'CUS','Khách',0,0,true,$3,$3)",[customer,installationId,ACTOR]);
+  await pool.query("INSERT INTO shared.sales_order_settings (installation_id,default_tax_mode,default_tax_rate,created_by,updated_by) VALUES ($1,'INCLUSIVE',10,$2,$2) ON CONFLICT (installation_id) DO UPDATE SET default_tax_mode='INCLUSIVE',default_tax_rate=10",[installationId,ACTOR]);
+  await pool.query("INSERT INTO shared.price_lists (id,installation_id,code,name,list_type,currency_code,priority,stacking_mode,stop_processing,is_active,created_by,updated_by) VALUES ($1,$2,'BASE','Giá chung','BASE','VND',100,'EXCLUSIVE',true,true,$3,$3)",[priceList,installationId,ACTOR]);
+  for(const [variantId,amount] of [[base,'35000'],[pack,'420000'],[tea,'430000']]){
+    await pool.query("INSERT INTO shared.price_list_items (id,installation_id,price_list_id,variant_id,adjustment_type,amount_minor,min_quantity,source_kind,is_active,created_by,updated_by) VALUES ($1,$2,$3,$4,'FIXED_PRICE',$5,0,'ADMIN',true,$6,$6)",[randomUUID(),installationId,priceList,variantId,amount,ACTOR]);
+  }
+  return {warehouseId,warehouse2Id,locationId,each,carton,product,base,pack,tea,channel,channel2,customer,priceList};
+}
+function definition(f,sku,overrides={}){
+  return {sku,name:'Combo '+sku,barcode:'BAR-'+sku,unitId:f.each,taxBasis:'INCLUSIVE',isActive:true,
+    components:[{variantId:f.pack,quantityPerBundle:'5'},{variantId:f.base,quantityPerBundle:'5'},{variantId:f.tea,quantityPerBundle:'1'}],...overrides};
+}
+
+test('combo commercial facts reconcile integer unit-price rounding, tax and overflow',()=>{
+  const a={ok:true,taxBasis:'INCLUSIVE',basisTotalMinor:'10',lines:[{variantId:'a',quantity:'3',allocatedBasisMinor:'10'}]};
+  const inclusive=service.buildComboCommercialFacts(a,'10');
+  assert.equal(inclusive.ok,true);
+  assert.equal(inclusive.lines[0].unitPriceMinor,'4');
+  assert.equal(inclusive.lines[0].roundingDiscountMinor,'2');
+  assert.equal(inclusive.totals.total,'10');
+  const exclusive=service.buildComboCommercialFacts({...a,taxBasis:'EXCLUSIVE'},'10');
+  assert.equal(exclusive.ok,true);
+  assert.equal(exclusive.totals.total,'11');
+  assert.equal(service.buildComboCommercialFacts({...a,taxBasis:'EXCLUSIVE',basisTotalMinor:'99999999999999',lines:[{variantId:'a',quantity:'1',allocatedBasisMinor:'99999999999999'}]},'10').code,'COMBO_MONEY_OVERFLOW');
+});
+
+test('combo foundation: real migrations, authenticated CRUD, price scopes and expiry, snapshots, stock and legacy isolation',async()=>{
+  const config=loadConfig({NODE_ENV:'test',HOST:'127.0.0.1',PORT:'3199',INSTALLATION_ID:'combo-'+randomUUID(),
+    DATABASE_URL:process.env.TEST_DATABASE_URL||process.env.DATABASE_URL||'postgresql://user:password@127.0.0.1:5432/npp_platform',
+    DATABASE_SSL_MODE:'disable',BACKEND_API_TOKEN:'test-token-0123456789abcdef',CORE_BOOTSTRAP_ACTOR_ID:'test:bootstrap',CORS_ORIGINS:'http://127.0.0.1:3003'});
+  const pool=getPool(config);
+  const installationId=config.installationId;
+  let server;
+  try{
+    await runMigrations(pool,CORE_API_MIGRATIONS);
+    assert.ok(CORE_API_MIGRATIONS.some(row=>row.id==='171_product_combo_foundation'));
+    const verified=await migrationVerifyWithAdapter(pool);
+    assert.equal(verified.verified,true,verified.issues.join(', '));
+    const f=await seed(pool,installationId);
+    server=await startServer({config});
+    const root='http://127.0.0.1:'+server.address().port+'/api/products/combos';
+    async function request(path,method='GET',body,key='combo-'+randomUUID(),authenticated=true){
+      const headers={'Content-Type':'application/json'};
+      if(authenticated)headers.Authorization='Bearer '+config.backendApiToken;
+      if(key!==null)headers['Idempotency-Key']=key;
+      const response=await fetch(root+path,{method,headers,...(body===undefined?{}:{body:JSON.stringify(body)})});
+      return {status:response.status,json:await response.json()};
+    }
+    assert.equal((await request('','GET',undefined,null,false)).status,401);
+    assert.equal((await request('','POST',definition(f,'NO-KEY'),null)).status,400);
+    assert.equal((await request('','POST',definition(f,'MILK-EA'))).status,409);
+    assert.equal((await request('','POST',definition(f,'BAR-CONFLICT',{barcode:'TEST-BAR'}))).status,409);
+    assert.equal((await request('','POST',definition(f,'FRACTION',{components:[{variantId:f.base,quantityPerBundle:'0.5'}]}))).status,400);
+
+    const duplicates=await Promise.all([request('','POST',definition(f,'RACE')),request('','POST',definition(f,'RACE'))]);
+    assert.deepEqual(duplicates.map(r=>r.status).sort(),[201,409]);
+
+    const ids=[];
+    for(const [i,price] of ['4190000','4290000','7090000'].entries()){
+      const payload=definition(f,'COMBO'+(i+1)),key='create-'+randomUUID();
+      const created=await request('','POST',payload,key);
+      assert.equal(created.status,201,JSON.stringify(created.json));
+      const combo=created.json.data;
+      assert.equal(combo.kind,'COMBO');
+      assert.equal(combo.isInventoryManaged,false);
+      const replay=await request('','POST',payload,key);
+      assert.equal(replay.status,201);
+      assert.equal(replay.json.data.id,combo.id);
+      ids.push(combo.id);
+      const priceRule=await request('/'+combo.id+'/prices','POST',{priceListId:f.priceList,adjustmentType:'FIXED_PRICE',amountMinor:price,effectiveFrom:START,effectiveTo:END});
+      assert.equal(priceRule.status,201,JSON.stringify(priceRule.json));
+      const ctx=context(installationId,[f.warehouseId,f.warehouse2Id]);
+      const quote=async(priceAt,channelId=f.channel,customerId=f.customer,warehouseId=f.warehouseId)=>service.previewCombo(pool,{requestContext:ctx,id:combo.id,payload:{warehouseId,bundleCount:'1',channelId,customerId,priceAt}});
+      const during=await quote(DURING);
+      assert.equal(during.ok,true,JSON.stringify(during));
+      assert.equal(during.preview.basisTotalMinor,price);
+      assert.equal(during.preview.totals.total,price);
+      assert.equal(during.preview.availableBundles,'0');
+      const otherChannel=await quote(START,f.channel2,null);
+      assert.equal(otherChannel.preview.basisTotalMinor,price);
+      assert.equal((await quote(BEFORE)).code,'BASE_PRICE_NOT_FOUND');
+      assert.equal((await quote(END)).code,'BASE_PRICE_NOT_FOUND');
+    }
+    const id=ids[0];
+    assert.equal((await service.getCombo(pool,{installationId:installationId+'-other',id})).code,'COMBO_NOT_FOUND');
+    assert.equal((await pricing.resolvePrice(pool,{installationId,payload:{variantId:id,priceAt:START,quantity:'1'}})).code,'VARIANT_NOT_FOUND');
+    assert.equal((await pool.query('SELECT count(*)::int n FROM shared.product_variants WHERE installation_id=$1 AND id=$2',[installationId,id])).rows[0].n,0);
+    assert.equal((await pool.query('SELECT count(*)::int n FROM shared.price_list_items WHERE installation_id=$1 AND variant_id=$2',[installationId,id])).rows[0].n,0);
+    // Collision is protected in both directions, including direct old imports.
+    await assert.rejects(pool.query("INSERT INTO shared.product_barcodes (id,installation_id,variant_id,barcode,normalized_barcode,barcode_type,is_active,created_by,updated_by) VALUES ($1,$2,$3,'COMBO1','COMBO1','INTERNAL',true,$4,$4)",[randomUUID(),installationId,f.base,ACTOR]),e=>e.code==='23505');
+    await assert.rejects(pool.query("UPDATE shared.product_variants SET sku='COMBO1' WHERE installation_id=$1 AND id=$2",[installationId,f.base]),e=>e.code==='23505');
+    assert.equal((await request('','POST',definition(f,'NESTED',{components:[{variantId:id,quantityPerBundle:'1'}]}))).status,400);
+
+    const scopedList=await pricing.createPriceList(pool,{installationId,payload:{code:'CH-SPECIAL',name:'Giá riêng',listType:'CHANNEL',channelId:f.channel},createdBy:ACTOR});
+    assert.equal(scopedList.ok,true,JSON.stringify(scopedList));
+    const scopedRule=await request('/'+id+'/prices','POST',{priceListId:scopedList.priceList.id,adjustmentType:'FIXED_PRICE',amountMinor:'4100000'});
+    assert.equal(scopedRule.status,201,JSON.stringify(scopedRule.json));
+    const ctx=context(installationId,[f.warehouseId,f.warehouse2Id]);
+    const quote=(warehouseId,channelId=f.channel,bundleCount='1')=>service.previewCombo(pool,{requestContext:ctx,id,payload:{warehouseId,bundleCount,channelId,customerId:f.customer,priceAt:START}});
+    assert.equal((await quote(f.warehouseId)).preview.basisTotalMinor,'4100000');
+    assert.equal((await quote(f.warehouseId,f.channel2)).preview.basisTotalMinor,'4190000');
+    const updatedRule=await request('/'+id+'/prices/'+scopedRule.json.data.id,'PATCH',{expectedRevision:'1',isActive:false});
+    assert.equal(updatedRule.status,200,JSON.stringify(updatedRule.json));
+    assert.equal((await quote(f.warehouseId)).preview.basisTotalMinor,'4190000');
+    const customerList=await pricing.createPriceList(pool,{installationId,payload:{code:'CUS-SPECIAL',name:'Giá khách riêng',listType:'CUSTOMER',customerId:f.customer},createdBy:ACTOR});
+    assert.equal(customerList.ok,true,JSON.stringify(customerList));
+    const customerRule=await request('/'+id+'/prices','POST',{priceListId:customerList.priceList.id,adjustmentType:'FIXED_PRICE',amountMinor:'4000000'});
+    assert.equal(customerRule.status,201,JSON.stringify(customerRule.json));
+    assert.equal((await quote(f.warehouseId,f.channel2)).preview.basisTotalMinor,'4000000');
+    const noCustomer=await service.previewCombo(pool,{requestContext:ctx,id,payload:{warehouseId:f.warehouseId,bundleCount:'1',channelId:f.channel2,priceAt:START}});
+    assert.equal(noCustomer.preview.basisTotalMinor,'4190000');
+    assert.equal((await request('/'+id+'/prices/'+customerRule.json.data.id,'PATCH',{expectedRevision:'1',isActive:false})).status,200);
+    await pool.query('UPDATE shared.product_variants SET conversion_to_base=6 WHERE installation_id=$1 AND id=$2',[installationId,f.pack]);
+    assert.equal((await quote(f.warehouseId)).code,'COMBO_COMPONENT_CHANGED');
+    await pool.query('UPDATE shared.product_variants SET conversion_to_base=12 WHERE installation_id=$1 AND id=$2',[installationId,f.pack]);
+    const denied=await service.previewCombo(pool,{requestContext:context(installationId,[]),id,payload:{warehouseId:f.warehouseId,bundleCount:'1',priceAt:START}});
+    assert.equal(denied.code,'WAREHOUSE_SCOPE_DENIED');
+
+    // The real stock projector supplies on-hand quantities, not direct writes
+    // to inventory_balances. Two sell units share the physical milk base.
+    for(const baseVariantId of [f.base,f.tea]){
+      const policy=await upsertInventoryTrackingPolicy(pool,{requestContext:ctx,payload:{baseVariantId,lotTrackingMode:'NONE',expiryTrackingMode:'NONE',locationRequired:true}});
+      assert.equal(policy.ok,true,JSON.stringify(policy));
+    }
+    const movement=await executeInventoryPost({adapter:pool,requestContext:ctx,idempotencyKey:'opening-'+randomUUID(),payload:{
+      movementType:'OPENING_BALANCE',sourceDomain:'INVENTORY',sourceDocumentType:'OPENING_BALANCE_IMPORT',sourceDocumentId:'opening-'+randomUUID(),documentDate:'2026-12-04',
+      lines:[{warehouseId:f.warehouseId,locationId:f.locationId,sourceVariantId:f.pack,sourceQuantity:'10',direction:'IN'},
+        {warehouseId:f.warehouseId,locationId:f.locationId,sourceVariantId:f.tea,sourceQuantity:'10',direction:'IN'}]}});
+    assert.equal(movement.ok,true,JSON.stringify(movement));
+    const quoted=await quote(f.warehouseId);
+    assert.equal(quoted.ok,true,JSON.stringify(quoted));
+    assert.equal(quoted.preview.availableBundles,'1');
+    assert.equal(quoted.preview.sufficientStock,true);
+    assert.equal((await quote(f.warehouseId,f.channel,'2')).preview.sufficientStock,false);
+    assert.equal((await quote(f.warehouse2Id)).preview.availableBundles,'0');
+
+    const changed=await request('/'+id,'PATCH',{expectedRevision:'1',name:'Combo đã sửa',components:[{variantId:f.pack,quantityPerBundle:'1'}]});
+    assert.equal(changed.status,200,JSON.stringify(changed.json));
+    assert.equal(changed.json.data.revision,'2');
+    assert.equal((await request('/'+id,'PATCH',{expectedRevision:'1',name:'Cũ'})).status,409);
+    const prior=await pool.query('SELECT count(*)::int n FROM shared.product_combo_components WHERE installation_id=$1 AND combo_id=$2 AND revision=1',[installationId,id]);
+    assert.equal(prior.rows[0].n,3);
+    const ordinary=await pricing.resolvePrice(pool,{installationId,payload:{variantId:f.pack,priceAt:START,quantity:'1'}});
+    assert.equal(ordinary.resolution.finalUnitPriceMinor,'420000');
+    await pool.query('UPDATE shared.product_variants SET is_active=false WHERE installation_id=$1 AND id=$2',[installationId,f.pack]);
+    assert.equal((await quote(f.warehouseId)).code,'COMBO_COMPONENT_NOT_ELIGIBLE');
+    const disabled=await request('/'+id,'PATCH',{expectedRevision:'2',isActive:false});
+    assert.equal(disabled.status,200,JSON.stringify(disabled.json));
+    assert.equal(disabled.json.data.isActive,false);
+    assert.equal((await quote(f.warehouseId)).code,'COMBO_NOT_PRICEABLE');
+    const audit=await pool.query("SELECT count(*)::int n FROM shared.core_audit_records WHERE installation_id=$1 AND resource_type='product_combo' AND resource_id=$2",[installationId,id]);
+    assert.equal(audit.rows[0].n,3); // create + update + deactivate, not replay
+  }finally{
+    if(server)await new Promise((resolve,reject)=>server.close(e=>e?reject(e):resolve()));
+    await closePool();
+  }
+});

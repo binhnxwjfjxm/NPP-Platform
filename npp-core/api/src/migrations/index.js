@@ -152,6 +152,7 @@ export const CORE_API_MIGRATIONS = Object.freeze([
   migration('168_sales_reporting_confirmed_date_index', 'sales/168_sales_reporting_confirmed_date_index.sql'),
   migration('169_manual_inbound_last_entered_cost_lookup', 'inventory/169_manual_inbound_last_entered_cost_lookup.sql'),
   migration('170_manual_inbound_confirmation_terminal_state', 'inventory/170_manual_inbound_confirmation_terminal_state.sql'),
+  migration('171_product_combo_foundation', 'shared/171_product_combo_foundation.sql'),
 ]);
 
 export { runMigrations };

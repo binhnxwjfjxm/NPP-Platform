@@ -1,20 +1,25 @@
-# Issue #1342 — Combo Lô A: implementation checkpoint (WIP)
+# Issue #1342 — Combo sản phẩm, lô A
 
-Baseline: main 45fe132f60f213022e7dc4e2b02836b012ab5577. This draft is not a production release.
+Baseline `main@45fe132f60f213022e7dc4e2b02836b012ab5577`. Source implementation on draft PR #1346; no production migration, deploy, or sale activation. CI, PostgreSQL tests and Codex must verify the final exact head.
 
-## Implemented in the initial diff
+## Design and invariants
+- New typed combo identity in shared.product_combos, not an entry in shared.product_variants. Combo cannot be used as a regular stock, purchase or sale variant. All physical components are tenant-scoped real, sellable, inventory-managed SKUs with exactly one active base unit. No nested combos.
+- Migration 171 adds versioned definitions, component snapshots, combo price-list target items and atomic normalized identifier arbitration. Existing product code/SKU/barcode overlap is preserved; combo codes may not overlap any ordinary catalog identifier. Historical code claims are reserved, including former barcodes. This is a deliberate compatibility/safety decision; backfill and trigger impact must pass rehearsal before any production migration.
+- No wholesale/retail fixed price columns. Use an existing global BASE price list for one price for all channels/customers by default. Optional scoped rules reuse existing price lists, scope SQL, candidate ordering, canonical adjustment and stacking engine. New target-specific item table keeps old SKU readers, import/export and order paths unchanged; it is not a separate price authority.
+- Explicit tax basis is mandatory, and preview must match Công Ty's existing order tax mode/rate; missing or mismatched tax setup fails closed. No invented VAT rates.
+- Exact price allocation uses server-resolved component reference prices as weights only. Bundle price does not inherit the sum or automatic extra discounts of its components. The allocation plus internal integer-unit-price rounding delta and canonical tax arithmetic reconcile each line and aggregate; all persisted numeric(20,6) money/quantity boundaries checked. Rounding delta is NOT a client manual override/permission bypass. Lot B must integrate a trusted combo grouping and saved-price snapshot boundary; later C reconciles partial delivery/returns.
+- Read-only preview obtains real stock availability from the canonical warehouse SKU preview (includes holds), groups shared inventory-base demand, and never creates stock or reserves it. Warehouse scope mandatory; no default warehouse guessing.
+- Catalog revisions are append-only through the API; changes and archive status preserve old component snapshots. Price rule PATCH uses its own optimistic revision. The quote contains server-generated component quantities, base identity, tax/price facts, trace, revision and fingerprint; Lot B must revalidate and persist these, not trust client quote contents. Combo price item IDs belong to the combo target table, not the legacy SKU price-rule FK; persist combo provenance in the trusted group snapshot rather than assigning a foreign combo rule ID to a physical line's legacy price_rule_id.
+- Product photo metadata reserves a deterministic R2 key under app-customer/combos; upload/render of actual binary is part of Lot B UI work, not a second storage provider.
+- Management endpoints only; no frontend menus, public customer portal, legacy SKU search exposure, order/stock writes or production feature switch.
 
-- Pure server-side BigInt arithmetic for physical component capacity, shared-base aggregation and exact largest-remainder allocation of a bundle's price on an explicitly selected tax basis.
-- Focused node tests. No production path imports these functions yet.
-- Codex P2 correction: reject bundle basis totals outside the 14 whole-digit capacity of existing numeric(20,6) monetary columns; exact nonnegative allocations cannot exceed the guarded total. A shared BigInt money guard is tested with canonical tax results and aggregated totals; actual post-tax and whole-document validation must be wired in the later integration, not assumed complete.
-- The initial helper does not resolve prices, compute tax, validate permissions, or reserve stock. Use canonical existing price, tax, stock and audit services for integration.
+## API (Công Ty)
+- GET/POST /api/products/combos; GET/PATCH /api/products/combos/:id.
+- GET/POST /api/products/combos/:id/prices; PATCH /api/products/combos/:id/prices/:ruleId.
+- POST /api/products/combos/:id/preview (read-only, scoped; no sale commit).
+- Existing product read/write, price read/write, inventory read permissions, canonical actor/installation context, audit transaction and idempotency for writes. Revision is a decimal string. Deactivate rather than hard-delete.
+- Price dates use existing half-open intervals; 05–20/12/2026 Vietnam time ends at 21/12/2026 00:00 +07:00. No actual owner combo fixtures are created in production.
 
-## Complete before ready for review
-
-1. Audit exact main and live migration registry; next registry entry at initial audit is after 170. Add only additive migration(s) with installation-scoped references and explicit combo identity, version/snapshot, component quantities, audit and uniqueness. Protect representative SKU against legacy sellable/purchasable/stock paths at DB/service level; do not expose combo as a normal SKU. Existing pricing validation requires sellable variants: do not flip representative sellability as a shortcut. Design a narrow trusted combo pricing boundary reusing the existing scope/priority/timestamp resolver. Keep ordinary SKU behavior unchanged.
-2. Implement catalog CRUD (name/SKU/barcode/image/active/units/components), permissions, stale revision protection, atomic transactions, audit/outbox and canonical idempotency; validate active physical components with exactly one inventory base; reject nested combos. Review both direct and import/update paths so legacy routes cannot make combo a physical SKU.
-3. Integrate canonical price and warehouse availability services; server resolves component prices, conversion and stock (including holds). Fail closed for missing references. Explicit tax basis; reuse sales-order-commercial tax functions, check actual persisted unit price and quantity precision, invoke validateComboMoneyPrecision on canonical post-tax line amounts and complete document totals (including ordinary lines), and verify exact reconciliation. Preserve explicit historical snapshots and distinguish component line identity. No order-write integration or UI until later lots. If a precision guard needs adjustment, add a real PostgreSQL regression before changing it.
-4. Cover CRUD, permission/tenant isolation, concurrent edits, migration registry and actual PostgreSQL test, price scopes/expiry and three fixture prices, multi-warehouse shared-base, fail-closed ordinary SKU consumer behavior, and ordinary catalog/pricing regressions.
-5. Run exact-head full required CI and independent Codex review, address findings in one batch, report tests and blockers. Leave draft/unmerged, no production migration, deploy, or data changes.
-
-Do not mark #1342 done from arithmetic tests alone.
+## Verification and rollout
+Added focused math tests, real PostgreSQL migration/API/price/stock/legacy-guard tests and permission tests. The code must still pass actual CI on this final head; no local PostgreSQL or full repo checkout in the current connector session. The initial P2 money overflow issue was fixed and prior SHA was reviewed clean; that is not evidence for this new diff.
+No merge, migration or deploy until owner authorization. Before production: backup and restore rehearsal, migration compatibility/performance and full A–D end-to-end gates, explicitly audit purge/rollback and legacy barcode consumers when activating combo data. No production migration workflow added here.

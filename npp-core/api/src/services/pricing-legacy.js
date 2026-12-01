@@ -383,7 +383,30 @@ function lineTotal(quantityScaled, unitPriceMinor) {
   return halfUp(quantityScaled * unitPriceMinor, SCALE);
 }
 
+// Combo pricing shares the same existing item validation and resolver.
+export function normalizeComboPriceItem(payload, comboId) {
+  return validatePriceItemInput({ ...payload, variantId: comboId, sourceKind: 'ADMIN', sourceKey: null });
+}
+
 export async function resolvePrice(client, { installationId, payload }) {
+  return resolveTargetPrice(client, { installationId, payload }, null);
+}
+
+// Internal trusted target: catalog service has loaded this combo for the
+// current installation. Never accept this object or a target override from
+// the ordinary pricing endpoint. No manual override for a bundle quote.
+export async function resolveComboPrice(client, { installationId, combo, payload }) {
+  if (!combo || combo.installationId !== installationId || combo.isActive !== true || !validUuid(combo.id)) {
+    return invalid('COMBO_NOT_PRICEABLE', 'Combo không còn hoạt động hoặc không tồn tại');
+  }
+  return resolveTargetPrice(client, { installationId, payload: {
+    quantity: payload.quantity, currencyCode: payload.currencyCode, priceAt: payload.priceAt,
+    channelId: payload.channelId, customerId: payload.customerId, customerGroupId: payload.customerGroupId,
+    variantId: combo.id,
+  } }, combo);
+}
+
+async function resolveTargetPrice(client, { installationId, payload }, combo) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return invalid('INVALID_INPUT', 'Pricing context is required');
   const variantId = text(payload.variantId);
   if (!validUuid(variantId)) return invalid('INVALID_VARIANT_ID', 'variantId must be a valid UUID');
@@ -399,7 +422,8 @@ export async function resolvePrice(client, { installationId, payload }) {
   for (const [field, value] of [['channelId', channelId], ['customerGroupId', customerGroupId], ['customerId', customerId]]) {
     if (value && !validUuid(value)) return invalid('INVALID_SCOPE_ID', `${field} must be a valid UUID`);
   }
-  const variant = await validatePriceableVariant(client, { installationId, variantId });
+  const variant = combo ? { ok: true, variant: { id: combo.id, sku: combo.sku, name: combo.name, kind: 'COMBO' } }
+    : await validatePriceableVariant(client, { installationId, variantId });
   if (!variant.ok) return variant;
   if (channelId) {
     const channel = await repo.getSalesChannelById(client, { installationId, id: channelId });
@@ -414,10 +438,13 @@ export async function resolvePrice(client, { installationId, payload }) {
     const group = await repo.getCustomerGroupForPricing(client, { installationId, customerGroupId });
     if (!group || !group.is_active) return invalid('CUSTOMER_GROUP_NOT_FOUND', 'Active customer group not found');
   }
-  const candidates = await repo.getResolutionCandidates(client, {
+  const candidateContext = {
     installationId, variantId, currencyCode, priceAt: at.value, quantity: quantity.value,
     channelId, customerGroupId, customerId,
-  });
+  };
+  const candidates = combo
+    ? await repo.getComboResolutionCandidates(client, { ...candidateContext, comboId: combo.id })
+    : await repo.getResolutionCandidates(client, candidateContext);
   const start = selectPricingStart(candidates);
   if (!start) return invalid('BASE_PRICE_NOT_FOUND', 'No active base or applicable fixed price is available for this SKU and currency');
   const base = start.candidate;
