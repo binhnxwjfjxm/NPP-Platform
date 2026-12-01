@@ -23,10 +23,6 @@ permissions:
   contents: read
   issues: write
 
-concurrency:
-  group: vps-company-backend-manual
-  cancel-in-progress: false
-
 jobs:
   deploy-or-rollback:
     if: >-
@@ -41,6 +37,11 @@ jobs:
           github.actor == 'gustavjung01'
         )
       )
+    # Serialize Company release/rollback with production DB migrations.
+    # Job-level scope avoids unrelated issue comments taking the lock.
+    concurrency:
+      group: vps-production-db-migration
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
