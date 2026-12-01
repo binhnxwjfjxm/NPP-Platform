@@ -45,8 +45,13 @@ async function mutate(req,res,options,context,pathname,payload,fn,entityKey,stat
         const result=await fn(client);
         if (!result.ok) return {failed:result};
         const entity=result[entityKey];
+        const before=result.beforeData;
+        const action=status===201?'create'
+          : typeof before?.isActive==='boolean' && before.isActive!==entity.isActive
+            ? (entity.isActive?'activate':'deactivate')
+            : 'update';
         await insertAuditRecord(client,buildAuditRecord({
-          requestContext:context,action:status===201?'create':'update',
+          requestContext:context,action,
           resourceType:entityKey==='combo'?'product_combo':'product_combo_price_item',
           resourceId:entity.id,beforeData:result.beforeData??null,afterData:entity,
         }));

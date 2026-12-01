@@ -352,3 +352,113 @@ test('Issue #562 Part 4 operations-only target preserves business master data', 
   assert.equal(result.intent.status, 'PURGED');
   assert.equal(Number((await pool.query('SELECT count(*)::int AS count FROM shared.customers WHERE installation_id = $1 AND id = $2', [installationId, customerId])).rows[0].count), 1);
 });
+
+
+const COMBO_TABLES = [
+  'product_combos', 'product_combo_revisions', 'product_combo_components',
+  'product_combo_price_items', 'combo_catalog_identifiers',
+];
+
+async function insertComboPurgeFixture(installationId, actor) {
+  const f = await insertApprovedPurchaseOrderFixture(installationId, actor);
+  const id = randomUUID();
+  const listId = randomUUID();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      'INSERT INTO shared.product_combos (id,installation_id,sku,barcode,current_revision,created_by) VALUES ($1,$2,$3,$4,1,$5)',
+      [id,installationId,'PURGE-COMBO','PURGE-COMBO-BAR',actor],
+    );
+    for (const revision of [1,2]) {
+      await client.query(
+        "INSERT INTO shared.product_combo_revisions (installation_id,combo_id,revision,name,barcode,unit_id,unit_code_snapshot,unit_name_snapshot,tax_basis,is_active,created_by) VALUES ($1,$2,$3,'Combo thử','PURGE-COMBO-BAR',$4,'EA','Bộ','INCLUSIVE',true,$5)",
+        [installationId,id,revision,f.unitId,actor],
+      );
+      await client.query(
+        "INSERT INTO shared.product_combo_components (installation_id,combo_id,revision,position,variant_id,base_variant_id,sku_snapshot,name_snapshot,unit_id,unit_code_snapshot,unit_name_snapshot,quantity_per_bundle,conversion_to_base) VALUES ($1,$2,$3,1,$4,$4,'TEST-SKU','Hàng thành phần',$5,'EA','Cái',1,1)",
+        [installationId,id,revision,f.variantId,f.unitId],
+      );
+    }
+    await client.query('UPDATE shared.product_combos SET current_revision=2 WHERE installation_id=$1 AND id=$2',[installationId,id]);
+    await client.query(
+      "INSERT INTO shared.price_lists (id,installation_id,code,name,list_type,currency_code,priority,stacking_mode,is_active,created_by,updated_by) VALUES ($1,$2,'BASE-COMBO','Giá chung','BASE','VND',100,'EXCLUSIVE',true,$3,$3)",
+      [listId,installationId,actor],
+    );
+    await client.query(
+      "INSERT INTO shared.product_combo_price_items (id,installation_id,combo_id,price_list_id,adjustment_type,amount_minor,created_by,updated_by) VALUES ($1,$2,$3,$4,'FIXED_PRICE',10000,$5,$5)",
+      [randomUUID(),installationId,id,listId,actor],
+    );
+    await client.query('COMMIT');
+    return { ...f, id, listId };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally { client.release(); }
+}
+
+async function comboTableCounts(installationId) {
+  const counts = {};
+  for (const table of COMBO_TABLES) {
+    counts[table] = (await pool.query('SELECT count(*)::int n FROM shared.' + table + ' WHERE installation_id=$1',[installationId])).rows[0].n;
+  }
+  return counts;
+}
+
+async function authorizedPurge(installationId, actor, targetCode) {
+  const fixedNow = new Date();
+  const backupJobId = await insertVerifiedBackup(installationId,actor,new Date(fixedNow.getTime()-60_000));
+  const intentId = await insertAuthorizedIntent({installationId,backupJobId,targetCode,actor});
+  const result = await executeDeletionIntent(pool,{requestContext:context(installationId),intentId,now:()=>fixedNow});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(result.intent.status,'PURGED');
+  return backupJobId;
+}
+
+test('Combo catalog purge honors authorized targets, deferred current revision FK and installation isolation', async () => {
+  const actor = 'test:owner';
+  const a = 'purge-combo-a-' + randomUUID();
+  const b = 'purge-combo-b-' + randomUUID();
+  const fa = await insertComboPurgeFixture(a,actor);
+  const fb = await insertComboPurgeFixture(b,actor);
+  const beforeA = await comboTableCounts(a);
+  const beforeB = await comboTableCounts(b);
+  assert.equal(beforeA.product_combos,1);
+  assert.equal(beforeA.product_combo_revisions,2);
+  assert.equal(beforeA.product_combo_components,2);
+  assert.equal(beforeA.product_combo_price_items,1);
+  assert.ok(beforeA.combo_catalog_identifiers >= 2);
+  await assert.rejects(pool.query('DELETE FROM shared.product_combos WHERE installation_id=$1 AND id=$2',[a,fa.id]),e=>e.code==='23503');
+
+  for (const target of ['ALL_BUSINESS_DATA','PRODUCTS_AND_INVENTORY']) {
+    const keys = (await buildBusinessPurgePlan(pool,target)).tables.map(row=>row.key);
+    for (const table of COMBO_TABLES) assert.ok(keys.includes('shared.'+table),table);
+    assert.ok(keys.indexOf('shared.product_combo_components') < keys.indexOf('shared.product_combo_revisions'));
+    assert.ok(keys.indexOf('shared.product_combo_revisions') < keys.indexOf('shared.product_combos'));
+    assert.ok(keys.indexOf('shared.combo_catalog_identifiers') < keys.indexOf('shared.product_combos'));
+    assert.ok(!keys.includes('shared.units_of_measure'));
+    assert.ok(!keys.includes('shared.backup_jobs'));
+    assert.ok(!keys.includes('shared.employees'));
+  }
+  const opsKeys = (await buildBusinessPurgePlan(pool,'OPERATIONS_ONLY')).tables.map(row=>row.key);
+  for (const table of COMBO_TABLES) assert.ok(!opsKeys.includes('shared.'+table),table);
+  const customerKeys = (await buildBusinessPurgePlan(pool,'CUSTOMERS_AND_SALES')).tables.map(row=>row.key);
+  assert.ok(customerKeys.includes('shared.product_combo_price_items'));
+  assert.ok(!customerKeys.includes('shared.product_combos'));
+  assert.ok(!customerKeys.includes('shared.product_combo_components'));
+
+  await authorizedPurge(a,actor,'OPERATIONS_ONLY');
+  assert.deepEqual(await comboTableCounts(a),beforeA);
+  assert.deepEqual(await comboTableCounts(b),beforeB);
+
+  const backupA = await authorizedPurge(a,actor,'PRODUCTS_AND_INVENTORY');
+  const empty = Object.fromEntries(COMBO_TABLES.map(table=>[table,0]));
+  assert.deepEqual(await comboTableCounts(a),empty);
+  assert.deepEqual(await comboTableCounts(b),beforeB);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM shared.units_of_measure WHERE installation_id=$1 AND id=$2',[a,fa.unitId])).rows[0].n,1);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM shared.backup_jobs WHERE installation_id=$1 AND id=$2',[a,backupA])).rows[0].n,1);
+
+  await authorizedPurge(b,actor,'ALL_BUSINESS_DATA');
+  assert.deepEqual(await comboTableCounts(b),empty);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM shared.units_of_measure WHERE installation_id=$1 AND id=$2',[b,fb.unitId])).rows[0].n,1);
+});

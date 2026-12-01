@@ -75,7 +75,7 @@ CREATE TABLE shared.product_combo_price_items (
   effective_to timestamptz NULL,
   source_kind text NOT NULL DEFAULT 'ADMIN' CHECK (source_kind = 'ADMIN'),
   source_key text NULL CHECK (source_key IS NULL),
-  external_rule_code text NULL,
+  external_rule_code text NULL CHECK (external_rule_code IS NULL OR char_length(btrim(external_rule_code)) BETWEEN 1 AND 128),
   is_active boolean NOT NULL DEFAULT true,
   revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -139,14 +139,24 @@ BEGIN
   END IF;
 END;
 $$;
-CREATE FUNCTION shared.guard_combo_catalog_identifier() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION shared.guard_combo_catalog_identifier() RETURNS trigger LANGUAGE plpgsql AS $
+DECLARE
+  claim_identifier text;
 BEGIN
   IF TG_TABLE_NAME = 'product_combos' THEN
     IF TG_OP = 'UPDATE' THEN
       IF OLD.installation_id = NEW.installation_id AND OLD.sku = NEW.sku AND OLD.barcode IS NOT DISTINCT FROM NEW.barcode THEN RETURN NEW; END IF;
     END IF;
-    PERFORM shared.claim_combo_catalog_identifier(NEW.installation_id, NEW.sku, 'COMBO', NEW.id);
-    PERFORM shared.claim_combo_catalog_identifier(NEW.installation_id, NEW.barcode, 'COMBO', NEW.id);
+    -- Acquire normalized claims in one deterministic order even for swapped
+    -- SKU/barcode pairs. A FOR loop fixes the order of lock acquisition.
+    FOR claim_identifier IN
+      SELECT DISTINCT upper(btrim(value)) COLLATE "C"
+      FROM unnest(ARRAY[NEW.sku, NEW.barcode]) AS identifiers(value)
+      WHERE value IS NOT NULL
+      ORDER BY 1
+    LOOP
+      PERFORM shared.claim_combo_catalog_identifier(NEW.installation_id, claim_identifier, 'COMBO', NEW.id);
+    END LOOP;
   ELSIF TG_TABLE_NAME = 'products' THEN
     IF TG_OP = 'UPDATE' THEN
       IF OLD.installation_id = NEW.installation_id AND OLD.code = NEW.code THEN RETURN NEW; END IF;

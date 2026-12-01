@@ -90,6 +90,14 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     const duplicates=await Promise.all([request('','POST',definition(f,'RACE')),request('','POST',definition(f,'RACE'))]);
     assert.deepEqual(duplicates.map(r=>r.status).sort(),[201,409]);
 
+    // Different SKU columns, swapped barcode claims: one winner, one
+    // controlled conflict, never a deadlock/503 or half-created definition.
+    const swapped=await Promise.all([
+      request('','POST',definition(f,'SWAP-A',{barcode:'SWAP-B'})),
+      request('','POST',definition(f,'SWAP-B',{barcode:'SWAP-A'})),
+    ]);
+    assert.deepEqual(swapped.map(row=>row.status).sort(),[201,409]);
+    assert.equal((await pool.query("SELECT count(*)::int n FROM shared.product_combos WHERE installation_id=$1 AND sku IN ('SWAP-A','SWAP-B')",[installationId])).rows[0].n,1);
     const ids=[];
     for(const [i,price] of ['4190000','4290000','7090000'].entries()){
       const payload=definition(f,'COMBO'+(i+1)),key='create-'+randomUUID();
@@ -128,14 +136,30 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
 
     const scopedList=await pricing.createPriceList(pool,{installationId,payload:{code:'CH-SPECIAL',name:'Giá riêng',listType:'CHANNEL',channelId:f.channel},createdBy:ACTOR});
     assert.equal(scopedList.ok,true,JSON.stringify(scopedList));
-    const scopedRule=await request('/'+id+'/prices','POST',{priceListId:scopedList.priceList.id,adjustmentType:'FIXED_PRICE',amountMinor:'4100000'});
+    const scopedRule=await request('/'+id+'/prices','POST',{priceListId:scopedList.priceList.id,adjustmentType:'FIXED_PRICE',amountMinor:'4100000',externalRuleCode:'COMBO-RULE-1'});
     assert.equal(scopedRule.status,201,JSON.stringify(scopedRule.json));
+    assert.equal(scopedRule.json.data.externalRuleCode,'COMBO-RULE-1');
     const ctx=context(installationId,[f.warehouseId,f.warehouse2Id]);
     const quote=(warehouseId,channelId=f.channel,bundleCount='1')=>service.previewCombo(pool,{requestContext:ctx,id,payload:{warehouseId,bundleCount,channelId,customerId:f.customer,priceAt:START}});
-    assert.equal((await quote(f.warehouseId)).preview.basisTotalMinor,'4100000');
+    const scopedQuote=await quote(f.warehouseId);
+    assert.equal(scopedQuote.preview.basisTotalMinor,'4100000');
+    assert.ok(scopedQuote.preview.price.steps.some(step=>step.externalRuleCode==='COMBO-RULE-1'));
     assert.equal((await quote(f.warehouseId,f.channel2)).preview.basisTotalMinor,'4190000');
-    const updatedRule=await request('/'+id+'/prices/'+scopedRule.json.data.id,'PATCH',{expectedRevision:'1',isActive:false});
+    const rulePath='/'+id+'/prices/'+scopedRule.json.data.id;
+    const editedRule=await request(rulePath,'PATCH',{expectedRevision:'1',externalRuleCode:'COMBO-RULE-2'});
+    assert.equal(editedRule.status,200,JSON.stringify(editedRule.json));
+    assert.equal(editedRule.json.data.externalRuleCode,'COMBO-RULE-2');
+    assert.ok((await quote(f.warehouseId)).preview.price.steps.some(step=>step.externalRuleCode==='COMBO-RULE-2'));
+    const updatedRule=await request(rulePath,'PATCH',{expectedRevision:'2',isActive:false});
     assert.equal(updatedRule.status,200,JSON.stringify(updatedRule.json));
+    assert.equal(updatedRule.json.data.externalRuleCode,'COMBO-RULE-2');
+    const activatedRule=await request(rulePath,'PATCH',{expectedRevision:'3',isActive:true});
+    assert.equal(activatedRule.status,200,JSON.stringify(activatedRule.json));
+    assert.equal(activatedRule.json.data.externalRuleCode,'COMBO-RULE-2');
+    assert.equal((await quote(f.warehouseId)).preview.basisTotalMinor,'4100000');
+    assert.equal((await request(rulePath,'PATCH',{expectedRevision:'4',isActive:false})).status,200);
+    const ruleAudit=await pool.query("SELECT action, count(*)::int n FROM shared.core_audit_records WHERE installation_id=$1 AND resource_type='product_combo_price_item' AND resource_id=$2 GROUP BY action",[installationId,scopedRule.json.data.id]);
+    assert.deepEqual(Object.fromEntries(ruleAudit.rows.map(row=>[row.action,row.n])),{create:1,update:1,deactivate:2,activate:1});
     assert.equal((await quote(f.warehouseId)).preview.basisTotalMinor,'4190000');
     const customerList=await pricing.createPriceList(pool,{installationId,payload:{code:'CUS-SPECIAL',name:'Giá khách riêng',listType:'CUSTOMER',customerId:f.customer},createdBy:ACTOR});
     assert.equal(customerList.ok,true,JSON.stringify(customerList));
@@ -183,8 +207,12 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     assert.equal(disabled.status,200,JSON.stringify(disabled.json));
     assert.equal(disabled.json.data.isActive,false);
     assert.equal((await quote(f.warehouseId)).code,'COMBO_NOT_PRICEABLE');
-    const audit=await pool.query("SELECT count(*)::int n FROM shared.core_audit_records WHERE installation_id=$1 AND resource_type='product_combo' AND resource_id=$2",[installationId,id]);
-    assert.equal(audit.rows[0].n,3); // create + update + deactivate, not replay
+    await pool.query('UPDATE shared.product_variants SET is_active=true WHERE installation_id=$1 AND id=$2',[installationId,f.pack]);
+    const enabled=await request('/'+id,'PATCH',{expectedRevision:'3',isActive:true});
+    assert.equal(enabled.status,200,JSON.stringify(enabled.json));
+    assert.equal(enabled.json.data.isActive,true);
+    const audit=await pool.query("SELECT action, count(*)::int n FROM shared.core_audit_records WHERE installation_id=$1 AND resource_type='product_combo' AND resource_id=$2 GROUP BY action",[installationId,id]);
+    assert.deepEqual(Object.fromEntries(audit.rows.map(row=>[row.action,row.n])),{create:1,update:1,deactivate:1,activate:1}); // replay is not a new audit
   }finally{
     if(server)await new Promise((resolve,reject)=>server.close(e=>e?reject(e):resolve()));
     await closePool();
