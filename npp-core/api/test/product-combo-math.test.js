@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeComboAvailability, allocateComboPrice } from '../src/services/product-combo-math.js';
+import { computeComboAvailability, allocateComboPrice, validateComboMoneyPrecision } from '../src/services/product-combo-math.js';
+import { taxAfterDiscount } from '../src/services/sales-order-commercial.js';
 
 const stock = (variantId, baseVariantId, quantityPerBundle, conversionToBase, availableBaseQuantity) =>
   ({ variantId, baseVariantId, quantityPerBundle, conversionToBase, availableBaseQuantity });
@@ -90,4 +91,46 @@ test('allocation rejects missing reference, zero weights on positive price, inva
   assert.equal(allocate('1', '0').code, 'INVALID_COMBO_PRICE_OR_COUNT');
   assert.equal(allocate('1', '1.5').code, 'INVALID_COMBO_PRICE_OR_COUNT');
   assert.equal(allocate('1', '1', [items[0], items[0]]).code, 'DUPLICATE_COMBO_COMPONENT');
+});
+
+test('allocation rejects amounts outside numeric(20,6) before returning price facts', () => {
+  const component = [{ variantId: 'a', quantityPerBundle: '1', referenceUnitPriceMinor: '1' }];
+  const maximum = '99999999999999';
+  const valid = allocate(maximum, '1', component);
+  assert.equal(valid.ok, true);
+  assert.equal(valid.basisTotalMinor, maximum);
+  assert.equal(valid.lines[0].allocatedBasisMinor, maximum);
+  assert.equal(allocate(maximum, '2', component).code, 'COMBO_MONEY_OVERFLOW');
+  assert.equal(allocate('100000000000000', '1', component).code, 'COMBO_MONEY_OVERFLOW');
+  // Document totals must fit even when each component allocation could fit.
+  assert.equal(allocate('50000000000000', '2', items).code, 'COMBO_MONEY_OVERFLOW');
+  assert.equal(allocate(maximum, '2', component, 'EXCLUSIVE').code, 'COMBO_MONEY_OVERFLOW');
+});
+
+test('money precision guard rejects canonical post-tax and accumulated total overflow', () => {
+  const maximum = 99999999999999n;
+  assert.equal(validateComboMoneyPrecision(0n, maximum).ok, true);
+  assert.equal(validateComboMoneyPrecision(maximum + 1n).code, 'COMBO_MONEY_OVERFLOW');
+  assert.equal(validateComboMoneyPrecision(-1n).code, 'COMBO_MONEY_OVERFLOW');
+  assert.equal(validateComboMoneyPrecision('1').code, 'COMBO_MONEY_OVERFLOW');
+  assert.equal(validateComboMoneyPrecision().code, 'COMBO_MONEY_OVERFLOW');
+
+  const inclusive = taxAfterDiscount({
+    grossMinor: maximum, discountMinor: 0n, taxMode: 'INCLUSIVE', taxRateScaled: 10_000_000n,
+  });
+  assert.equal(inclusive.ok, true);
+  assert.equal(validateComboMoneyPrecision(inclusive.lineSubtotalMinor, inclusive.taxMinor, inclusive.lineTotalMinor).ok, true);
+
+  const exclusive = taxAfterDiscount({
+    grossMinor: maximum, discountMinor: 0n, taxMode: 'EXCLUSIVE', taxRateScaled: 10_000_000n,
+  });
+  assert.equal(exclusive.ok, true);
+  assert.equal(validateComboMoneyPrecision(exclusive.lineSubtotalMinor, exclusive.taxMinor, exclusive.lineTotalMinor).code, 'COMBO_MONEY_OVERFLOW');
+
+  const line = taxAfterDiscount({
+    grossMinor: 50_000_000_000_000n, discountMinor: 0n, taxMode: 'EXCLUSIVE', taxRateScaled: 10_000_000n,
+  });
+  assert.equal(line.ok, true);
+  assert.equal(validateComboMoneyPrecision(line.lineTotalMinor).ok, true);
+  assert.equal(validateComboMoneyPrecision(line.lineTotalMinor * 2n).code, 'COMBO_MONEY_OVERFLOW');
 });

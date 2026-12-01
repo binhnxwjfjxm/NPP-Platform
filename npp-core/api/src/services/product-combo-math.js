@@ -2,10 +2,24 @@
 // from an installation-scoped catalog/pricing/warehouse snapshot, never trusted
 // from the client. No writes, pricing override, stock reservation or sales entry.
 const QTY_SCALE = 1_000_000n;
-const STOCK_SCALE = QTY_SCALE * QTY_SCALE;
+// Sales Order line and version amounts use numeric(20,6): at most 14 whole digits.
+const SALES_MONEY_LIMIT_MINOR = 100_000_000_000_000n;
 
 function failure(code, message, details = {}) {
   return { ok: false, code, message, retryable: false, details };
+}
+
+/**
+ * Validate nonnegative whole minor amounts before persistence. Use the same
+ * guard on canonical post-tax line amounts and accumulated document totals
+ * (including ordinary lines) when wiring the sales-order integration.
+ */
+export function validateComboMoneyPrecision(...amountsMinor) {
+  if (amountsMinor.length === 0 || amountsMinor.some(amount =>
+    typeof amount !== 'bigint' || amount < 0n || amount >= SALES_MONEY_LIMIT_MINOR)) {
+    return failure('COMBO_MONEY_OVERFLOW', 'Số tiền combo vượt giới hạn lưu chứng từ hoặc không hợp lệ');
+  }
+  return { ok: true };
 }
 
 function parseUnsigned(value, fractionDigits, wholeDigits) {
@@ -114,6 +128,9 @@ export function allocateComboPrice({ bundlePriceMinor, bundleCount, taxBasis, co
   const normalized = normalizeComponentQuantities(components);
   if (!normalized.ok) return normalized;
   const target = price * count;
+  const moneyPrecision = validateComboMoneyPrecision(target);
+  if (!moneyPrecision.ok) return moneyPrecision;
+  // All allocated amounts are nonnegative and sum to target, so they also fit.
   const rows = [];
   let totalWeight = 0n;
   for (const { component, variantId, quantity } of normalized.components) {
