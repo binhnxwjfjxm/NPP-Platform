@@ -322,6 +322,14 @@ export async function previewCombo(client, { requestContext, id, payload }) {
     bundleCount, warehouseId, taxBasis:combo.taxBasis, price:bundlePrice.resolution,
     components:snapshots.map((row,i)=>({ ...row, ...commercial.lines[i], position:i+1 })),
     basisTotalMinor:allocation.basisTotalMinor, totals:commercial.totals };
-  const fingerprint = createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+  // A quote is tied to resolved policy, quantities, tax and catalog revision,
+  // not the instant at which an unchanged quote was requested. Never accept a
+  // client-selected historical pricing time when saving a new sales group.
+  const withoutTime = ({ priceAt: _time, ...price }) => price;
+  const fingerprint = createHash('sha256').update(JSON.stringify({
+    ...snapshot,
+    price: withoutTime(snapshot.price),
+    components: snapshot.components.map(row=>({ ...row, referencePrice:withoutTime(row.referencePrice) })),
+  })).digest('hex');
   return { ok:true, preview:{ ...snapshot, availableBundles:availability.availableBundles, sufficientStock:BigInt(availability.availableBundles)>=BigInt(bundleCount), fingerprint } };
 }

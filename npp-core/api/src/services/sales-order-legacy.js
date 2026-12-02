@@ -1,3 +1,4 @@
+import { hasComboLine } from './sales-order-combo-marker.js';
 import * as repository from '../db/repositories/sales-order.js';
 import * as pricingService from './pricing.js';
 import * as documentNumberRepository from '../db/repositories/document-numbering.js';
@@ -671,7 +672,16 @@ async function prepareLines(client, { requestContext, header, payload }) {
   for (let index = 0; index < payload.lines.length; index += 1) {
     const input = payload.lines[index] ?? {};
     if (!isUuid(input.variantId)) return failure('INVALID_VARIANT_ID', 'Every line requires a valid variant ID', false, { line: index + 1 });
-    const variant = await repository.getSalesVariant(client, { installationId: requestContext.installationId, id: input.variantId });
+    // Only the trusted commercial wrapper can supply a previously persisted
+    // combo component. Preserve its physical snapshot on an unchanged draft,
+    // even if the current catalog has since been renamed or deactivated.
+    const savedCombo = requestContext?.commercialPricingBoundary === true ? input.commercialAppliedPrice?.savedComboLine : null;
+    const variant = savedCombo ? {
+      id:savedCombo.variantId, sku:savedCombo.sku, product_name:savedCombo.itemName,
+      unit_id:savedCombo.unitId, unit_code:savedCombo.unitCode, conversion_to_base:savedCombo.conversionToBase,
+      product_is_active:true, product_is_orderable:true, is_active:true, is_sellable:true, unit_is_active:true,
+      allows_fractional:true,
+    } : await repository.getSalesVariant(client, { installationId: requestContext.installationId, id: input.variantId });
     if (!variant) return failure('SKU_NOT_FOUND', 'SKU not found', false, { line: index + 1 });
     if (!variant.product_is_active || !variant.product_is_orderable || !variant.is_active || !variant.is_sellable) {
       return failure('SKU_NOT_SELLABLE', 'SKU is inactive or not enabled for Sales', false, { line: index + 1 });
@@ -680,7 +690,9 @@ async function prepareLines(client, { requestContext, header, payload }) {
     const quantity = decimalScaled(input.quantity, { allowZero: false });
     const conversion = decimalScaled(variant.conversion_to_base, { allowZero: false });
     if (quantity === null || conversion === null) return failure('INVALID_QUANTITY', 'Quantity or unit conversion is invalid', false, { line: index + 1 });
-    const weightSnapshot = calculateLineWeightSnapshot({ weightValue: variant.weight_value, weightUomCode: variant.weight_uom_code, quantity: formatScaled(quantity) });
+    const weightSnapshot = savedCombo
+      ? {ok:true,unitWeightKg:savedCombo.unitWeightKg,lineWeightKg:savedCombo.lineWeightKg}
+      : calculateLineWeightSnapshot({ weightValue: variant.weight_value, weightUomCode: variant.weight_uom_code, quantity: formatScaled(quantity) });
     if (!weightSnapshot.ok) return failure('SKU_WEIGHT_INVALID', 'Khối lượng SKU không hợp lệ; hãy cập nhật Danh mục sản phẩm.', false, { line: index + 1 });
     if (!variant.allows_fractional && quantity % SCALE !== 0n) return failure('FRACTIONAL_QUANTITY_NOT_ALLOWED', 'Selected unit does not allow fractional quantity', false, { line: index + 1 });
 
@@ -997,6 +1009,9 @@ export async function confirmSalesOrder(client, { requestContext, id, versionNum
   if (!version || version.version_status !== 'draft') return failure('SALES_ORDER_DRAFT_NOT_FOUND', 'Draft version not found');
   const lines = await repository.getSalesOrderVersionLines(client, { installationId: requestContext.installationId, versionId: version.id });
   if (lines.length < 1) return failure('EMPTY_SALES_ORDER', 'Sales Order must contain at least one line');
+  // Recheck under the order/version lock: an overlapping draft save cannot
+  // turn an earlier ordinary-order check into permission to confirm a combo.
+  if (lines.some(hasComboLine)) return failure('COMBO_CONFIRM_LOCKED','Đơn có combo chưa được phép chốt.');
 
   let orderNumber = loaded.order.order_number;
   let allocationId = loaded.order.order_number_allocation_id;

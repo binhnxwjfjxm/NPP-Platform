@@ -1,4 +1,6 @@
 import { IDEMPOTENCY_KEY_PATTERN } from '@npp/contracts';
+import { prepareComboDraftGroups, projectComboGroups, hasComboLine } from './sales-order-combo-draft.js';
+import { validateComboMoneyPrecision } from './product-combo-math.js';
 import * as legacy from './sales-order-legacy.js';
 import * as appliedPriceService from './sales-order-applied-price.js';
 import * as fulfillmentService from './sales-fulfillment.js';
@@ -393,11 +395,11 @@ async function resolveChannel(client, { requestContext, payload }) {
   return { ok: true, channel };
 }
 
-async function prepareCommercialPayload(client, { requestContext, payload, sourceVersion = null }) {
+async function prepareCommercialPayload(client, { requestContext, payload, sourceVersion = null, allowCombo = true }) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return failure('INVALID_INPUT', 'Sales Order payload is required');
   }
-  if (!Array.isArray(payload.lines) || payload.lines.length === 0) {
+  if (!Array.isArray(payload.lines) || (payload.lines.length === 0 && !payload.comboGroups?.length)) {
     return failure('EMPTY_SALES_ORDER', 'Sales Order must contain at least one line');
   }
 
@@ -419,6 +421,8 @@ async function prepareCommercialPayload(client, { requestContext, payload, sourc
     );
   }
   const normalizedPayload = { ...payload, salesChannelId, priceSelectionMode };
+  const combos = await prepareComboDraftGroups(client, { requestContext, payload:normalizedPayload, sourceVersion, allowCombo });
+  if (!combos.ok) return combos;
   const documentDiscount = normalizeDocumentDiscount(payload, requestContext);
   if (!documentDiscount.ok) return documentDiscount;
   const hasLineDiscount = payload.lines.some(nonZeroLegacyLineDiscount);
@@ -579,7 +583,25 @@ async function prepareCommercialPayload(client, { requestContext, payload, sourc
     }));
   }
 
+  // Append groups in request order after ordinary rows. The canonical trace,
+  // not a client price or a fake manual override, owns each component price.
+  for (const combo of combos.lines) {
+    const quantity = parseScaledDecimal(combo.input.quantity, { allowZero:false, maxWholeDigits:14 });
+    if (quantity === null || halfUp(quantity * BigInt(combo.unitPrice), SCALE) - combo.rounding !== combo.basis) {
+      return failure('COMBO_SNAPSHOT_INVALID','Phân bổ giá combo không khớp dòng hàng');
+    }
+    grossByLine.push(combo.basis);
+    commercialLines.push(Object.freeze({
+      lineNumber:commercialLines.length+1,input:combo.input,quantity,
+      baseUnitPriceMinor:combo.unitPrice,systemUnitPriceMinor:combo.unitPrice,finalUnitPriceMinor:combo.unitPrice,
+      systemTrace:Object.freeze([combo.marker]),fingerprint:combo.marker.header.fingerprint,
+      priceSource:'PRICE_ENGINE',manualOverride:false,manualReason:null,combo,
+    }));
+  }
   const grossTotalMinor = grossByLine.reduce((sum, value) => sum + value, 0n);
+  if (combos.groupCount && !validateComboMoneyPrecision(grossTotalMinor, grossTotalMinor + combos.lines.reduce((sum,line)=>sum+line.rounding,0n)).ok) {
+    return failure('COMBO_MONEY_OVERFLOW','Tổng tiền đơn có combo vượt giới hạn chứng từ');
+  }
   const targetMinor = documentDiscountTarget({
     mode: documentDiscount.mode,
     valueScaled: documentDiscount.scaled,
@@ -596,8 +618,11 @@ async function prepareCommercialPayload(client, { requestContext, payload, sourc
       unitPriceMinor: line.finalUnitPriceMinor,
       source: line.manualOverride ? 'MANUAL_OVERRIDE' : 'PRICE_ENGINE',
       manualReason: line.manualReason,
+      ...(line.combo?.savedLine ? { savedComboLine:line.combo.savedLine } : {}),
     }),
-    ...(documentDiscount.positive
+    ...(line.combo
+      ? { discountMode:'TOTAL_AMOUNT', discountValue:(line.combo.rounding + allocated.allocations[index]).toString() }
+      : documentDiscount.positive
       ? {
           discountMode: 'TOTAL_AMOUNT',
           discountValue: allocated.allocations[index].toString(),
@@ -611,6 +636,7 @@ async function prepareCommercialPayload(client, { requestContext, payload, sourc
     priceSelectionMode,
     documentDiscount,
     commercialLines,
+    comboGroupCount:combos.groupCount,
     legacyPayload: Object.freeze({
       ...normalizedPayload,
       lines: Object.freeze(legacyLines),
@@ -646,7 +672,7 @@ function mergeCommercialFacts(salesOrder, facts) {
           }) : line;
         })
       : version.lines;
-    return commercial ? Object.freeze({
+    return commercial ? Object.freeze(projectComboGroups({
       ...version,
       salesChannelId: commercial.sales_channel_id ?? null,
       salesChannelCode: commercial.sales_channel_code_snapshot ?? null,
@@ -656,7 +682,7 @@ function mergeCommercialFacts(salesOrder, facts) {
       documentDiscountValue: String(commercial.document_discount_value ?? 0),
       documentDiscountReason: commercial.document_discount_reason ?? null,
       lines,
-    }) : version;
+    })) : version;
   });
   const current = versions.find(
     (version) => String(version.versionNumber) === String(salesOrder.currentVersionNumber),
@@ -738,6 +764,23 @@ async function applySnapshotAndReload(client, {
   prepared,
 }) {
   if (!result.ok) return result;
+  if (prepared.comboGroupCount) {
+    const version=result.salesOrder.versions?.find(row=>Number(row.versionNumber)===Number(versionNumber));
+    const amounts=[version?.subtotal,version?.discountTotal,version?.taxTotal,version?.total].map(storedVnd);
+    if (amounts.some(value=>value===null)||!validateComboMoneyPrecision(...amounts.map(BigInt)).ok) {
+      return failure('COMBO_MONEY_OVERFLOW','Tổng tiền đơn có combo vượt giới hạn chứng từ');
+    }
+    for (const fact of prepared.commercialLines.filter(row=>row.combo)) {
+      const line=version.lines?.find(row=>row.lineNumber===fact.lineNumber);
+      const component=fact.combo.marker.component;
+      if (!line||line.variantId!==component.variantId||line.unitId!==component.unitId
+        || parseScaledDecimal(line.quantity)!==parseScaledDecimal(component.quantity)
+        || parseScaledDecimal(line.baseQuantity)!==parseScaledDecimal(component.baseQuantity)
+        || storedVnd(line.unitPrice)!==fact.combo.unitPrice) {
+        return failure('COMBO_SNAPSHOT_INVALID','Dòng hàng lưu không khớp phân bổ combo');
+      }
+    }
+  }
   const applied = await commercialRepository.applyCommercialSnapshot(client, {
     installationId: requestContext.installationId,
     salesOrderId: result.salesOrder.id,
@@ -758,7 +801,14 @@ async function applySnapshotAndReload(client, {
     requestContext,
     id: result.salesOrder.id,
   });
-  return enrichResult(client, requestContext, reloaded);
+  const enriched=await enrichResult(client, requestContext, reloaded);
+  if (prepared.comboGroupCount && enriched.ok) {
+    const saved=enriched.salesOrder.versions?.find(row=>Number(row.versionNumber)===Number(versionNumber));
+    if (saved?.comboSnapshotInvalid||saved?.comboGroups?.length!==prepared.comboGroupCount) {
+      return failure('COMBO_SNAPSHOT_INVALID','Không thể xác nhận nhóm combo sau khi lưu');
+    }
+  }
+  return enriched;
 }
 
 export async function listSalesOrders(client, input) {
@@ -880,6 +930,7 @@ export async function updateSalesOrderDraft(client, {
   if (!preserved.ok) return preserved;
   const prepared = await prepareCommercialPayload(client, {
     requestContext, payload: preserved.payload, sourceVersion,
+    allowCombo: before.salesOrder.status==='draft' && before.salesOrder.sourceType==='MANUAL' && sourceVersionNumber===null,
   });
   if (!prepared.ok) return prepared;
   const result = await legacy.updateSalesOrderDraft(client, {
@@ -1098,6 +1149,9 @@ async function verifyDraftPricing(client, {
   );
   if (!priceSelectionMode) return failure('INVALID_PRICE_SELECTION_MODE', 'Cách áp dụng giá không hợp lệ.');
 
+  if (snapshot.lines.some(hasComboLine)) {
+    return failure('COMBO_CONFIRM_LOCKED','Đơn có combo chưa được chốt cho đến khi hoàn thành nghiệp vụ kho, giao hàng và công nợ.');
+  }
   const changed = [];
   for (const line of snapshot.lines) {
     // A matching marker is written only from a validated, server-read saved line.
