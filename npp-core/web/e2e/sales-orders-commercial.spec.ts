@@ -543,6 +543,12 @@ test('lưu, mở lại, sửa và in ba combo thực cùng SKU bán lẻ', async
       editor.getByRole('button',{name:'Xem giá và thêm combo',exact:true}).click(),
     ]);
     expect(quoted.ok(),await quoted.text()).toBeTruthy();
+    const quote=(await quoted.json()).data;
+    expect(quote.taxBasis).toBe(settings.defaultTaxMode);
+    expect(quote.components).toHaveLength(1);
+    expect(quote.components[0].taxMode).toBe(settings.defaultTaxMode);
+    expect(Number(quote.components[0].taxRate)).toBe(Number(settings.defaultTaxRate));
+    expect(String(quote.price.finalUnitPriceMinor)).toBe(values[i]);
     await expect(groups).toHaveCount(i+1);
     await expect(groups.nth(i)).toContainText(combos[i].sku);
   }
