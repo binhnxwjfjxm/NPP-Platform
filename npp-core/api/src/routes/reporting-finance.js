@@ -213,6 +213,87 @@ export async function agingReport(adapter, requestContext, filters, warehouseIds
 // returns before the receivable is posted. Attribute the booked net revenue
 // to retained quantities (cumulative rounding absorbs the residual) and
 // deduct exact return cost facts. Share this SQL with the full export.
+// An accepted trip sale is comparable only after the unsold quantity has
+// been reconciled to posted return movements with their original issue
+// cost. Full pickup/delivery remains unchanged. Reuse in report and export.
+export const DELIVERY_SALES_EVENTS_SQL = `delivery_sales_events AS (
+    SELECT 'SALE'::text AS event_kind,
+           document.id AS accounting_document_id,
+           document.source_document_number AS document_number,
+           document.source_document_date AS document_date,
+           document.customer_id, document.customer_code_snapshot AS customer_code,
+           document.customer_name_snapshot AS customer_name,
+           document.warehouse_id, document.warehouse_code_snapshot AS warehouse_code,
+           issue_line.base_variant_id AS variant_id, line.sku_snapshot AS sku,
+           document.currency_code,
+           (line.gross_amount - line.discount_amount)::numeric AS net_revenue,
+           CASE WHEN cost.status = 'COSTED'
+                     AND line.accepted_base_quantity = issue_line.issued_base_quantity - COALESCE(returned.quantity, 0)
+                     AND COALESCE(returned.invalid_count, 0) = 0
+                     AND COALESCE(returned.missing_cost_count, 0) = 0
+                     AND COALESCE(returned.bad_cost_count, 0) = 0
+                THEN -cost.value_delta - COALESCE(returned.value_delta, 0)
+                ELSE NULL END::numeric AS cogs,
+           CASE WHEN line.accepted_base_quantity <> issue_line.issued_base_quantity - COALESCE(returned.quantity, 0)
+                     OR COALESCE(returned.invalid_count, 0) > 0
+                     OR COALESCE(returned.bad_cost_count, 0) > 0 THEN 'ANOMALY'
+                WHEN COALESCE(returned.missing_cost_count, 0) > 0 THEN NULL
+                ELSE cost.status END AS cost_status,
+           cost.rebuild_run_id,
+           greatest(cost.costing_completed_at, returned.costing_completed_at) AS costing_completed_at,
+           line.id AS source_line_id,
+           issue_line.inventory_movement_line_id AS costing_movement_line_id
+      FROM accounting.receivable_documents document
+      JOIN accounting.receivable_document_lines line
+        ON line.installation_id = document.installation_id
+       AND line.receivable_document_id = document.id
+      LEFT JOIN sales.delivery_order_inventory_issue_lines issue_line
+        ON issue_line.installation_id = line.installation_id
+       AND issue_line.id = line.inventory_issue_line_id
+      LEFT JOIN latest_cost cost
+        ON cost.inventory_movement_line_id = issue_line.inventory_movement_line_id
+      LEFT JOIN LATERAL (
+        SELECT sum(return_line.returned_base_quantity) AS quantity,
+               sum(return_cost.value_delta) AS value_delta,
+               count(*) FILTER (WHERE receipt_line.id IS NULL) AS invalid_count,
+               count(*) FILTER (WHERE return_cost.inventory_movement_line_id IS NULL) AS missing_cost_count,
+               count(*) FILTER (
+                 WHERE return_cost.inventory_movement_line_id IS NOT NULL
+                   AND (return_cost.status <> 'COSTED'
+                     OR return_cost.source_cost_type <> 'ORIGINAL_ISSUE_COST'
+                     OR (return_cost.metadata ->> 'originalCostFactId') IS DISTINCT FROM cost.cost_fact_id::text)
+               ) AS bad_cost_count,
+               max(return_cost.costing_completed_at) AS costing_completed_at
+          FROM logistics.trip_return_receipt_lines return_line
+          JOIN logistics.trip_return_receipts receipt
+            ON receipt.installation_id = return_line.installation_id
+           AND receipt.id = return_line.receipt_id
+           AND receipt.status = 'POSTED'
+          LEFT JOIN inventory.inventory_movement_lines receipt_line
+            ON receipt_line.installation_id = return_line.installation_id
+           AND receipt_line.id = return_line.inventory_movement_line_id
+           AND receipt_line.movement_id = receipt.inventory_movement_id
+           AND receipt_line.direction = 'IN'
+           AND receipt_line.base_quantity_delta = return_line.returned_base_quantity
+           AND receipt_line.warehouse_id = issue_line.warehouse_id
+           AND receipt_line.base_variant_id = issue_line.base_variant_id
+           AND receipt_line.location_id IS NOT DISTINCT FROM issue_line.location_id
+           AND receipt_line.lot_id IS NOT DISTINCT FROM issue_line.lot_id
+          LEFT JOIN latest_cost return_cost
+            ON return_cost.inventory_movement_line_id = receipt_line.id
+         WHERE return_line.installation_id = issue_line.installation_id
+           AND return_line.inventory_issue_line_id = issue_line.id
+      ) returned ON true
+     WHERE document.installation_id = $1
+       AND document.warehouse_id = ANY($2::uuid[])
+       AND ($5::uuid IS NULL OR document.warehouse_id = $5::uuid)
+       AND document.direction = 'DEBIT'
+       AND document.source_document_type NOT IN ('MANUAL_SALES_ORDER', 'DIRECT_PICKUP_SALES_ORDER')
+       AND document.document_type IN ('SALE_DELIVERY','SALE_PICKUP')
+       AND document.status <> 'reversed'
+       AND document.source_document_date BETWEEN $3::date AND $4::date
+  )`;
+
 export const DIRECT_SALES_EVENTS_SQL = `direct_sales_events AS (
     SELECT 'SALE'::text AS event_kind,
            document.id AS accounting_document_id,
@@ -336,7 +417,8 @@ export async function grossMarginReport(adapter, requestContext, filters, wareho
   const params = [requestContext.installationId, warehouseIds, filters.from, filters.to, filters.warehouseId];
   const eventsCte = `WITH latest_cost AS (
     SELECT DISTINCT ON (fact.inventory_movement_line_id)
-           fact.inventory_movement_line_id, fact.status, fact.value_delta,
+           fact.inventory_movement_line_id, fact.id AS cost_fact_id,
+           fact.status, fact.value_delta, fact.source_cost_type, fact.metadata,
            fact.currency_code, fact.rebuild_run_id, run.completed_at AS costing_completed_at
       FROM inventory.inventory_cost_facts fact
       JOIN inventory.inventory_cost_rebuild_runs run
@@ -346,39 +428,7 @@ export async function grossMarginReport(adapter, requestContext, filters, wareho
        AND fact.warehouse_id = ANY($2::uuid[])
        AND ($5::uuid IS NULL OR fact.warehouse_id = $5::uuid)
      ORDER BY fact.inventory_movement_line_id, run.completed_at DESC, fact.rebuild_run_id DESC
-  ), delivery_sales_events AS (
-    SELECT 'SALE'::text AS event_kind,
-           document.id AS accounting_document_id,
-           document.source_document_number AS document_number,
-           document.source_document_date AS document_date,
-           document.customer_id, document.customer_code_snapshot AS customer_code,
-           document.customer_name_snapshot AS customer_name,
-           document.warehouse_id, document.warehouse_code_snapshot AS warehouse_code,
-           issue_line.base_variant_id AS variant_id, line.sku_snapshot AS sku,
-           document.currency_code,
-           (line.gross_amount - line.discount_amount)::numeric AS net_revenue,
-           CASE WHEN cost.status = 'COSTED' THEN -cost.value_delta ELSE NULL END::numeric AS cogs,
-           cost.status AS cost_status, cost.rebuild_run_id, cost.costing_completed_at,
-           line.id AS source_line_id,
-           issue_line.inventory_movement_line_id AS costing_movement_line_id
-      FROM accounting.receivable_documents document
-      JOIN accounting.receivable_document_lines line
-        ON line.installation_id = document.installation_id
-       AND line.receivable_document_id = document.id
-      LEFT JOIN sales.delivery_order_inventory_issue_lines issue_line
-        ON issue_line.installation_id = line.installation_id
-       AND issue_line.id = line.inventory_issue_line_id
-      LEFT JOIN latest_cost cost
-        ON cost.inventory_movement_line_id = issue_line.inventory_movement_line_id
-     WHERE document.installation_id = $1
-       AND document.warehouse_id = ANY($2::uuid[])
-       AND ($5::uuid IS NULL OR document.warehouse_id = $5::uuid)
-       AND document.direction = 'DEBIT'
-       AND document.source_document_type NOT IN ('MANUAL_SALES_ORDER', 'DIRECT_PICKUP_SALES_ORDER')
-       AND document.document_type IN ('SALE_DELIVERY','SALE_PICKUP')
-       AND document.status <> 'reversed'
-       AND document.source_document_date BETWEEN $3::date AND $4::date
-  ), ${DIRECT_SALES_EVENTS_SQL}, return_events AS (
+  ), ${DELIVERY_SALES_EVENTS_SQL}, ${DIRECT_SALES_EVENTS_SQL}, return_events AS (
     SELECT 'RETURN'::text AS event_kind,
            adjustment_document.id AS accounting_document_id,
            adjustment_document.source_document_number AS document_number,
@@ -520,7 +570,7 @@ export async function grossMarginReport(adapter, requestContext, filters, wareho
     filters: Object.freeze({ from: filters.from, to: filters.to, warehouseId: filters.warehouseId }),
     basis: Object.freeze({
       revenue: 'recognized receivable lines, net of line discount and excluding tax; received customer returns reverse net revenue proportionally',
-      cogs: 'latest Phase 7 MWA_V1 cost fact by exact inventory movement line; OUT is sign-reversed into positive COGS and return IN becomes negative COGS; undelivered direct returns reduce the original issue cost',
+      cogs: 'latest Phase 7 MWA_V1 cost fact by exact inventory movement line; OUT is sign-reversed into positive COGS and return IN becomes negative COGS; undelivered direct and trip returns reduce the original issue cost; unreconciled trip quantities are cost exceptions',
       comparableCurrency: 'VND only; non-VND sales are surfaced as exceptions and never mixed with VND cost',
       lineage: 'receivable line -> delivery inventory issue line or direct Sales Order inventory movement line -> immutable cost fact; return credit -> return receipt movement line -> immutable cost fact',
     }),
