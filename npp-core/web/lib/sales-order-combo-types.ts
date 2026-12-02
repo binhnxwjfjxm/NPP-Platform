@@ -40,7 +40,10 @@ export type ComboQuote = {
   sufficientStock?: boolean;
 };
 
-export type SalesOrderComboGroup = ComboQuote & {
+// Persisted components extend the quote with the actual version-line identity.
+// Replace the array property, rather than intersecting two array types whose
+// map/reduce overloads can expose only the unpersisted component type.
+export type SalesOrderComboGroup = Omit<ComboQuote, 'components'> & {
   groupId: string;
   orderContext: ComboOrderContext;
   components: (ComboQuoteComponent & { lineId: string; lineTotal: string })[];
