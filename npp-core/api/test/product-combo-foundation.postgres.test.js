@@ -20,6 +20,7 @@ import { rebuildCosting } from '../src/services/inventory-costing.js';
 import { rebuildOpenCosting } from '../src/services/inventory-costing-periods.js';
 import { recordDriverDeliveryAttempt } from '../src/services/logistics-driver-delivery.js';
 import { receiveTripReturn, closeReconciledTrip } from '../src/services/logistics-trip-reconciliation.js';
+import { executeReceiveCustomerReturn } from '../src/services/sales-delivery-inventory.js';
 import { recordCodCollection, createCodHandover, getDriverCodOverview } from '../src/services/cod-settlement-driver.js';
 import { acceptCodHandover } from '../src/services/cod-settlement-reconciliation.js';
 import { grossMarginReport } from '../src/routes/reporting-finance.js';
@@ -640,20 +641,32 @@ async function verifyComboTripLifecycle({pool,config,server,f,draftCtx,transact,
   // Post-sale customer return is different from the 30 unsold units already
   // received by the warehouse. Refund against the posted credit only.
   const draft=(await api(returnPath,{payload:{lines:[returnLine(15)]}})).customerReturn;
-  const received=(await api(returnPath+'/'+draft.id+'/receive',{payload:{documentDate:'2026-12-06',expectedRevision:draft.revision,
-    lines:draft.lines.map(row=>({customerReturnLineId:row.id,acceptedQuantity:row.requestedBaseQuantity}))}})).customerReturn;
+  // Credit recognition is based on the actual receiving context, not the
+  // inventory documentDate. HTTP uses wall clock, whereas this trip uses
+  // a deterministic business timeline. Execute the same transactional
+  // receive service with that timeline (HTTP receipt/replay is already
+  // covered by verifyComboPickupLifecycle).
+  const receiveArgs={adapter:pool,requestContext:company('2026-12-06T02:00:00Z'),
+    customerReturnId:draft.id,idempotencyKey:key('customer-receive'),
+    payload:{documentDate:'2026-12-06',expectedRevision:draft.revision,
+      lines:draft.lines.map(row=>({customerReturnLineId:row.id,acceptedQuantity:row.requestedBaseQuantity}))}};
+  const received=(await check(executeReceiveCustomerReturn(receiveArgs))).customerReturn;
+  const receiptReplay=await check(executeReceiveCustomerReturn(receiveArgs));
+  assert.equal(receiptReplay.replayed,true);
+  assert.equal(receiptReplay.customerReturn.inventoryMovementId,received.inventoryMovementId);
   assert.equal(received.status,'received');
   const credit=(await pool.query(
-    "SELECT d.id,d.original_amount,d.remaining_amount,a.accepted_base_quantity,a.adjustment_amount FROM accounting.customer_return_adjustment_lines a JOIN accounting.receivable_documents d ON d.installation_id=a.installation_id AND d.id=a.adjustment_receivable_document_id WHERE a.installation_id=$1 AND a.customer_return_id=$2",
+    "SELECT d.id,d.source_document_date::text AS source_date,d.original_amount,d.remaining_amount,a.accepted_base_quantity,a.adjustment_amount FROM accounting.customer_return_adjustment_lines a JOIN accounting.receivable_documents d ON d.installation_id=a.installation_id AND d.id=a.adjustment_receivable_document_id WHERE a.installation_id=$1 AND a.customer_return_id=$2",
     [installationId,received.id])).rows;
   assert.equal(credit.length,1);
+  assert.equal(credit[0].source_date,'2026-12-06','return credit is recognized on the receiving business day');
   const creditAmount=Number(carton.lineTotal)/4;
   assert.deepEqual([Number(credit[0].original_amount),Number(credit[0].remaining_amount),Number(credit[0].accepted_base_quantity),Number(credit[0].adjustment_amount)],[creditAmount,creditAmount,15,creditAmount]);
   await checkStock(145,9);
   assert.equal(await balance(),-creditAmount);
   assert.equal(Number((await api(returnPath+'/eligibility?deliveryOrderId='+delivery.id)).find(row=>row.issueLineId===issueLine.id).availableReturnBaseQuantity),15);
   await api(returnPath,{payload:{lines:[returnLine(16)]},status:409,errorCode:'CUSTOMER_RETURN_QUANTITY_CONFLICT'});
-  const refundPayload={sourceCreditDocumentId:credit[0].id,amount:String(creditAmount),refundMethod:'CASH',destinationReference:'Khách nhận tiền tại quầy',reason:'Hoàn tiền hàng đã trả',refundDate:'2026-12-05'};
+  const refundPayload={sourceCreditDocumentId:credit[0].id,amount:String(creditAmount),refundMethod:'CASH',destinationReference:'Khách nhận tiền tại quầy',reason:'Hoàn tiền hàng đã trả',refundDate:'2026-12-06'};
   await api('/api/customer-refunds',{payload:{...refundPayload,amount:String(creditAmount+1)},status:409,errorCode:'REFUND_EXCEEDS_AVAILABLE_CREDIT'});
   // Verify that the actual HTTP transaction commits exactly one audit and
   // outbox event for each refund mutation, including retries. Do not bypass
@@ -676,7 +689,7 @@ async function verifyComboTripLifecycle({pool,config,server,f,draftCtx,transact,
   await checkRefundEffects(refunded.id,['create-refund'],['accounting.customer_refund.posted']);
   assert.equal(await balance(),0);
   const reversalPath='/api/customer-refunds/'+refunded.id+'/reverse';
-  const reversalPayload={reason:'Kiểm thử đảo hoàn tiền',reversedAt:'2026-12-05T06:00:00Z'};
+  const reversalPayload={reason:'Kiểm thử đảo hoàn tiền',reversedAt:'2026-12-06T06:00:00Z'};
   const reversalKey=key('refund-reverse');
   const reversed=await api(reversalPath,{payload:reversalPayload,status:200,requestKey:reversalKey});
   assert.equal(reversed.status,'reversed');
@@ -696,8 +709,9 @@ async function verifyComboTripLifecycle({pool,config,server,f,draftCtx,transact,
     [installationId,returned.receiptId])).rows;
   assert.equal(tripMovement.length,1);
   assert.equal(tripMovement[0].metadata.originalInventoryMovementLineId,undefined);
-  const netRevenue=receivableLines.reduce((sum,row)=>sum+Number(row.gross_amount)-Number(row.discount_amount),0)
-    -(Number(carton.lineSubtotal)-Number(carton.discountAmount))/4;
+  const salesRevenue=receivableLines.reduce((sum,row)=>sum+Number(row.gross_amount)-Number(row.discount_amount),0);
+  const returnRevenue=(Number(carton.lineSubtotal)-Number(carton.discountAmount))/4;
+  const netRevenue=salesRevenue-returnRevenue;
   const expectedCogs=34000; // (77 - 30 - 15) milk × 1000 + one tea × 2000
   for(const projector of [rebuildCosting,rebuildOpenCosting]){
     const rebuilt=await rebuild(projector);
@@ -721,6 +735,19 @@ async function verifyComboTripLifecycle({pool,config,server,f,draftCtx,transact,
     assert.equal(Number(report.summary.netRevenueVnd),netRevenue);
     assert.equal(Number(report.summary.cogsVnd),expectedCogs);
     assert.equal(Number(report.summary.grossMarginVnd),netRevenue-expectedCogs);
+    // Check both sides independently: unsold trip stock reduces original
+    // sale cost without a second revenue entry, and a later customer return
+    // is recognized on the return credit day.
+    const saleDay=await grossMarginReport(pool,costContext(),{...reportFilters,to:'2026-12-05'},[warehouseId]);
+    const returnDay=await grossMarginReport(pool,costContext(),{...reportFilters,from:'2026-12-06'},[warehouseId]);
+    assert.deepEqual(saleDay.exceptions,[],JSON.stringify(saleDay.exceptions));
+    assert.deepEqual(returnDay.exceptions,[],JSON.stringify(returnDay.exceptions));
+    assert.equal(Number(saleDay.summary.netRevenueVnd),salesRevenue);
+    assert.equal(Number(saleDay.summary.cogsVnd),49000);
+    assert.equal(Number(returnDay.summary.netRevenueVnd),-returnRevenue);
+    assert.equal(Number(returnDay.summary.cogsVnd),-15000);
+    assert.equal(returnDay.lines.length,1);
+    assert.equal(returnDay.lines[0].accountingDocumentId,credit[0].id);
     const selection=normalizeGrossMarginReportingExportSelection({dimension:'lines',format:'csv',columns:['documentNumber','sku','netRevenue','cogs']});
     const exported=await createGrossMarginReportingExport(pool,{requestContext:costContext(),filters:reportFilters,warehouseIds:[warehouseId],selection});
     try{assert.equal(exported.rowCount,5);assert.ok(exported.size>0);}finally{await exported.cleanup();}
