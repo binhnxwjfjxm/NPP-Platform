@@ -35,6 +35,7 @@ export async function getConfirmedFulfillmentInput(client, {
        line.variant_id AS sales_variant_id,
        line.sku_snapshot,
        line.base_quantity AS ordered_base_quantity,
+       line.pricing_trace_snapshot,
        selected_variant.product_id,
        product.is_inventory_managed,
        ARRAY(

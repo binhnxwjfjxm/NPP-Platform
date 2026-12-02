@@ -1,4 +1,5 @@
 import { hasComboLine } from './sales-order-combo-marker.js';
+import { comboLifecyclePreviewEnabled, validateComboConfirmation } from './sales-order-combo-draft.js';
 import * as repository from '../db/repositories/sales-order.js';
 import * as pricingService from './pricing.js';
 import * as documentNumberRepository from '../db/repositories/document-numbering.js';
@@ -985,7 +986,7 @@ async function ensureSalesOrderSeries(client, { installationId, actorId }) {
   return series ?? documentNumberRepository.getDocumentNumberSeriesByCode(client, { installationId, code: SALES_ORDER_SERIES_CODE });
 }
 
-export async function confirmSalesOrder(client, { requestContext, id, versionNumber, idempotencyKey, expectedRevision = null }) {
+export async function confirmSalesOrder(client, { requestContext, id, versionNumber, idempotencyKey, expectedRevision = null, verifiedCombo = false }) {
   if (!isUuid(id)) return failure('SALES_ORDER_NOT_FOUND', 'Sales order not found');
   const loaded = await loadOrder(client, { requestContext, id, forUpdate: true });
   if (!loaded.ok) return loaded;
@@ -1011,7 +1012,15 @@ export async function confirmSalesOrder(client, { requestContext, id, versionNum
   if (lines.length < 1) return failure('EMPTY_SALES_ORDER', 'Sales Order must contain at least one line');
   // Recheck under the order/version lock: an overlapping draft save cannot
   // turn an earlier ordinary-order check into permission to confirm a combo.
-  if (lines.some(hasComboLine)) return failure('COMBO_CONFIRM_LOCKED','Đơn có combo chưa được phép chốt.');
+  if (lines.some(hasComboLine)) {
+    // Only the commercial wrapper opts into the test-only first confirm.
+    // Amendments remain blocked until execution unwind is covered.
+    if (!verifiedCombo || !comboLifecyclePreviewEnabled(requestContext) || loaded.order.status !== 'draft') {
+      return failure('COMBO_CONFIRM_LOCKED','Đơn có combo chưa được phép chốt.');
+    }
+    const validated = validateComboConfirmation(version,lines);
+    if (!validated.ok) return validated;
+  }
 
   let orderNumber = loaded.order.order_number;
   let allocationId = loaded.order.order_number_allocation_id;

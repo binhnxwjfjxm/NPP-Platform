@@ -183,6 +183,7 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     }
     // Lot B draft integration: all three configured price points, overlapping
     // physical SKU, independent groups, document discount and historic prices.
+    let lotCOrderId;
     const previousPreviewFlag=process.env.NPP_COMBO_LOT_B_PREVIEW;
     process.env.NPP_COMBO_LOT_B_PREVIEW='true';
     const draftCtx={...context(installationId,[f.warehouseId,f.warehouse2Id]),sourceApp:'npp-operations-web',roles:['bootstrap'],
@@ -255,6 +256,7 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal(Number(preserved.salesOrder.versions.find(row=>row.status==='draft').total),17380000);
       const demand=await pool.query("SELECT count(*)::int n FROM sales.sales_orders WHERE installation_id=$1 AND id=$2 AND status='confirmed'",[installationId,orderId]);
       assert.equal(demand.rows[0].n,0);
+      lotCOrderId=orderId;
     } finally {
       if(previousPreviewFlag===undefined)delete process.env.NPP_COMBO_LOT_B_PREVIEW;
       else process.env.NPP_COMBO_LOT_B_PREVIEW=previousPreviewFlag;
@@ -363,6 +365,99 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     assert.equal(quoted.preview.sufficientStock,true);
     assert.equal((await quote(f.warehouseId,f.channel,'2')).preview.sufficientStock,false);
     assert.equal((await quote(f.warehouse2Id)).preview.availableBundles,'0');
+
+    // Lot C: real confirmation, canonical hold and rollback. The existing
+    // draft retains its two groups and expired allocation without repricing.
+    const lotBFlag=process.env.NPP_COMBO_LOT_B_PREVIEW;
+    const lotCFlag=process.env.NPP_COMBO_LOT_C_PREVIEW;
+    try {
+      process.env.NPP_COMBO_LOT_B_PREVIEW='true';
+      process.env.NPP_COMBO_LOT_C_PREVIEW='true';
+      const expiredContext={...draftCtx,receivedAt:END};
+      const read=await orders.getSalesOrder(pool,{requestContext:expiredContext,id:lotCOrderId});
+      const saved=read.salesOrder.versions.find(row=>row.status==='draft');
+      const confirm=async(requestContext=expiredContext)=>transact(client=>orders.confirmSalesOrder(client,{
+        requestContext,id:lotCOrderId,expectedRevision:read.salesOrder.revision,idempotencyKey:'lot-c-confirm-'+randomUUID(),
+      }));
+      const blocked=await confirm({...expiredContext,sourceApp:'retail-web',roles:[]});
+      assert.equal(blocked.code,'COMBO_CONFIRM_LOCKED');
+      await pool.query('UPDATE shared.sales_order_settings SET allow_backorder=false WHERE installation_id=$1',[installationId]);
+      const insufficient=await confirm();
+      assert.equal(insufficient.code,'SALES_ORDER_INSUFFICIENT_STOCK',JSON.stringify(insufficient));
+      const afterFailure=await orders.getSalesOrder(pool,{requestContext:expiredContext,id:lotCOrderId});
+      assert.equal(afterFailure.salesOrder.status,'draft');
+      assert.equal(afterFailure.salesOrder.number,null);
+      const demands=async(orderId)=>(await pool.query(
+        "SELECT sales_order_line_id,base_variant_id,sales_variant_id,ordered_base_quantity,reserved_base_quantity,backordered_base_quantity FROM sales.sales_order_fulfillment_demands WHERE installation_id=$1 AND sales_order_id=$2 AND state='ACTIVE' ORDER BY line_number",
+        [installationId,orderId])).rows;
+      assert.deepEqual(await demands(lotCOrderId),[]);
+      await pool.query('UPDATE shared.sales_order_settings SET allow_backorder=true WHERE installation_id=$1',[installationId]);
+      const confirmed=await confirm();
+      assert.equal(confirmed.ok,true,JSON.stringify(confirmed));
+      assert.equal(confirmed.salesOrder.status,'confirmed');
+      assert.ok(confirmed.salesOrder.number);
+      const final=confirmed.salesOrder.versions.find(row=>row.status==='confirmed');
+      assert.equal(Number(final.total),17380000);
+      assert.deepEqual(final.comboGroups.map(row=>row.groupId),saved.comboGroups.map(row=>row.groupId));
+      assert.deepEqual(final.lines.map(row=>row.id),saved.lines.map(row=>row.id));
+      const held=await demands(lotCOrderId);
+      assert.equal(held.length,7);
+      assert.deepEqual(new Set(held.map(row=>row.sales_order_line_id)),new Set(saved.lines.map(row=>row.id)));
+      const sum=(rows,key)=>rows.reduce((n,row)=>n+Number(row[key]),0);
+      const milk=held.filter(row=>row.base_variant_id===f.base);
+      const tea=held.filter(row=>row.base_variant_id===f.tea);
+      assert.equal(sum(milk,'ordered_base_quantity'),272);
+      assert.equal(sum(milk,'reserved_base_quantity'),120);
+      assert.equal(sum(milk,'backordered_base_quantity'),152);
+      assert.equal(sum(tea,'ordered_base_quantity'),4);
+      assert.equal(sum(tea,'reserved_base_quantity'),4);
+      assert.equal(sum(tea,'backordered_base_quantity'),0);
+      assert.ok(held.every(row=>[f.pack,f.base,f.tea].includes(row.sales_variant_id)));
+      assert.equal(confirmed.salesOrder.fulfillmentStatus,'partially_reserved');
+      const cancel=await transact(client=>orders.cancelSalesOrder(client,{
+        requestContext:expiredContext,id:lotCOrderId,idempotencyKey:'lot-c-cancel-'+randomUUID(),payload:{reason:'Kiểm thử hoàn trả giữ hàng'},
+      }));
+      assert.equal(cancel.ok,true,JSON.stringify(cancel));
+      assert.equal(cancel.salesOrder.status,'cancelled');
+      assert.deepEqual(await demands(lotCOrderId),[]);
+      assert.equal((await quote(f.warehouseId)).preview.availableBundles,'1');
+
+      // Fully stocked path: one combo and a separate carton of the same SKU.
+      await pool.query('UPDATE shared.sales_order_settings SET allow_backorder=false WHERE installation_id=$1',[installationId]);
+      const fullQuote=await service.previewCombo(pool,{requestContext:draftCtx,id,payload:{
+        warehouseId:f.warehouseId,bundleCount:'1',channelId:f.channel,customerId:f.customer,priceAt:START,
+      }});
+      assert.equal(fullQuote.ok,true,JSON.stringify(fullQuote));
+      const fullDraft=await transact(client=>orders.createSalesOrder(client,{requestContext:draftCtx,payload:{
+        sourceType:'MANUAL',customerMode:'EXISTING',customerId:f.customer,warehouseId:f.warehouseId,
+        salesChannelId:f.channel,currency:'VND',priceSelectionMode:'STANDARD',deliveryMode:'PICKUP',collectionPolicy:'PREPAID',
+        lines:[{variantId:f.pack,quantity:'1',taxMode:'INCLUSIVE',taxRate:'10'}],
+        comboGroups:[{comboId:id,bundleCount:'1',expectedFingerprint:fullQuote.preview.fingerprint}],
+      }}));
+      assert.equal(fullDraft.ok,true,JSON.stringify(fullDraft));
+      const fullId=fullDraft.salesOrder.id;
+      const full=await transact(client=>orders.confirmSalesOrder(client,{
+        requestContext:draftCtx,id:fullId,idempotencyKey:'lot-c-full-'+randomUUID(),
+      }));
+      assert.equal(full.ok,true,JSON.stringify(full));
+      assert.equal(full.salesOrder.fulfillmentStatus,'reserved');
+      assert.equal(Number(full.salesOrder.versions.find(row=>row.status==='confirmed').total),4610000);
+      const fullHeld=await demands(fullId);
+      assert.equal(fullHeld.length,4);
+      assert.equal(sum(fullHeld.filter(row=>row.base_variant_id===f.base),'reserved_base_quantity'),77);
+      assert.equal(sum(fullHeld.filter(row=>row.base_variant_id===f.tea),'reserved_base_quantity'),1);
+      assert.equal(sum(fullHeld,'backordered_base_quantity'),0);
+      const fullCancelled=await transact(client=>orders.cancelSalesOrder(client,{
+        requestContext:draftCtx,id:fullId,idempotencyKey:'lot-c-full-cancel-'+randomUUID(),payload:{reason:'Kiểm thử hủy giữ hàng đủ'},
+      }));
+      assert.equal(fullCancelled.ok,true,JSON.stringify(fullCancelled));
+      assert.deepEqual(await demands(fullId),[]);
+      assert.equal((await quote(f.warehouseId)).preview.availableBundles,'1');
+    } finally {
+      if(lotBFlag===undefined)delete process.env.NPP_COMBO_LOT_B_PREVIEW; else process.env.NPP_COMBO_LOT_B_PREVIEW=lotBFlag;
+      if(lotCFlag===undefined)delete process.env.NPP_COMBO_LOT_C_PREVIEW; else process.env.NPP_COMBO_LOT_C_PREVIEW=lotCFlag;
+      await pool.query('UPDATE shared.sales_order_settings SET allow_backorder=true WHERE installation_id=$1',[installationId]);
+    }
 
     const changed=await request('/'+id,'PATCH',{expectedRevision:'1',name:'Combo đã sửa',components:[{variantId:f.pack,quantityPerBundle:'1'}]});
     assert.equal(changed.status,200,JSON.stringify(changed.json));

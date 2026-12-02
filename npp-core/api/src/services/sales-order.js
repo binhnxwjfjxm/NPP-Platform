@@ -1,5 +1,5 @@
 import { IDEMPOTENCY_KEY_PATTERN } from '@npp/contracts';
-import { prepareComboDraftGroups, projectComboGroups, hasComboLine } from './sales-order-combo-draft.js';
+import { prepareComboDraftGroups, projectComboGroups, hasComboLine, comboLifecyclePreviewEnabled } from './sales-order-combo-draft.js';
 import { validateComboMoneyPrecision } from './product-combo-math.js';
 import * as legacy from './sales-order-legacy.js';
 import * as appliedPriceService from './sales-order-applied-price.js';
@@ -1149,11 +1149,15 @@ async function verifyDraftPricing(client, {
   );
   if (!priceSelectionMode) return failure('INVALID_PRICE_SELECTION_MODE', 'Cách áp dụng giá không hợp lệ.');
 
-  if (snapshot.lines.some(hasComboLine)) {
+  const comboVerified = snapshot.lines.some(hasComboLine);
+  if (comboVerified && !comboLifecyclePreviewEnabled(requestContext)) {
     return failure('COMBO_CONFIRM_LOCKED','Đơn có combo chưa được chốt cho đến khi hoàn thành nghiệp vụ kho, giao hàng và công nợ.');
   }
   const changed = [];
   for (const line of snapshot.lines) {
+    // The locked legacy path validates the allocated price and all group
+    // facts. Ordinary SKU repricing would overwrite the combo allocation.
+    if (hasComboLine(line)) continue;
     // A matching marker is written only from a validated, server-read saved line.
     // New and deliberately repriced rows still go through the live quote checks.
     if (hasSavedPriceSnapshot(snapshot.version, line)) continue;
@@ -1215,7 +1219,7 @@ async function verifyDraftPricing(client, {
         false,
         { lines: changed },
       )
-    : { ok: true };
+    : { ok: true, comboVerified };
 }
 
 export async function confirmSalesOrder(client, {
@@ -1275,7 +1279,8 @@ export async function confirmSalesOrder(client, {
     id,
     versionNumber: resolvedVersion,
     idempotencyKey,
-    expectedRevision,
+    expectedRevision: verified.comboVerified ? expectedRevision ?? existing.salesOrder.revision : expectedRevision,
+    verifiedCombo: verified.comboVerified === true,
   });
   if (!result.ok) return result;
   const fulfillment = await fulfillmentService.replaceSalesOrderFulfillmentDemand(client, {

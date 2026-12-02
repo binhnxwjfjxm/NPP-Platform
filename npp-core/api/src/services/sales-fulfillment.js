@@ -1,4 +1,5 @@
 import * as repository from '../db/repositories/sales-fulfillment.js';
+import { COMBO_LINE_MARKER, comboLineTrace } from './sales-order-combo-marker.js';
 import { loadDemandHoldAvailability } from './sales-fulfillment-hold.js';
 import { replenishPendingHoldScopes, lockOrderStockScopes } from './sales-fulfillment-replenishment.js';
 
@@ -128,6 +129,13 @@ function normalizeInputRows(rows, requestContext) {
 
   const normalized = [];
   for (const row of rows) {
+    const combo = comboLineTrace(row).find(step=>step?.kind===COMBO_LINE_MARKER);
+    if (combo && (row.is_inventory_managed !== true
+      || !Array.isArray(row.base_variant_ids) || row.base_variant_ids.length !== 1
+      || row.base_variant_ids[0] !== combo.component?.baseVariantId)) {
+      return failure('COMBO_COMPONENT_CHANGED','Hàng thành phần combo đã thay đổi mã tồn cơ sở hoặc chính sách tồn kho. Hãy kiểm tra lại đơn.',false,
+        {line:Number(row.line_number),salesVariantId:row.sales_variant_id});
+    }
     if (row.is_inventory_managed === false) continue;
     if (row.is_inventory_managed !== true) {
       return failure(

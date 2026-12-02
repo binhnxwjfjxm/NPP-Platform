@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { COMBO_LINE_MARKER, comboLineTrace as traceOf } from './sales-order-combo-marker.js';
 export { hasComboLine } from './sales-order-combo-marker.js';
 import { previewCombo } from './product-combos.js';
-import { parseScaledDecimal, halfUp } from './sales-order-commercial.js';
+import { parseScaledDecimal, halfUp, taxAfterDiscount } from './sales-order-commercial.js';
 import { storedVnd } from './sales-order-saved-price.js';
 import { validateComboMoneyPrecision } from './product-combo-math.js';
 
@@ -27,6 +27,15 @@ function enabled(requestContext) {
     && process.env.NPP_COMBO_LOT_B_PREVIEW === 'true'
     && (requestContext?.sourceApp === 'npp-operations-web'
       || (process.env.NODE_ENV === 'test' && requestContext?.roles?.includes('bootstrap')));
+}
+// Lot C may exercise confirmation in isolated tests only. Neither flag
+// enables production, and the Lot B switch alone cannot authorize confirm.
+export function comboLifecyclePreviewEnabled(requestContext) {
+  return process.env.NODE_ENV === 'test'
+    && process.env.NPP_COMBO_LOT_C_PREVIEW === 'true'
+    && enabled(requestContext)
+    && ['core.product.read','core.price.read','core.inventory.read','core.sales-order.confirm']
+      .every(permission => requestContext.permissions?.includes(permission));
 }
 function orderContext(payload) {
   const customerMode=String(payload?.customerMode??'EXISTING').toUpperCase();
@@ -79,6 +88,68 @@ export function readSavedComboGroups(version) {
     if (amount(group.header.basisTotalMinor)!==basis) return bad();
   }
   return {ok:true,groups,lineIds};
+}
+
+// Called under the order/version lock with persisted PostgreSQL rows.
+// Never reprice a combo from its live catalog or accept a client snapshot.
+export function validateComboConfirmation(version, lines) {
+  const bad = () => failure('COMBO_SNAPSHOT_INVALID','Dữ liệu giá, thuế hoặc thành phần combo đã lưu không khớp.');
+  const saved = readSavedComboGroups({
+    lines: lines.map(line => ({
+      id:line.id, variantId:line.variant_id, unitId:line.unit_id,
+      quantity:line.ordered_quantity, baseQuantity:line.base_quantity,
+      conversionToBase:line.conversion_to_base, unitPrice:line.unit_price,
+      taxMode:line.tax_mode, taxRate:line.tax_rate, priceSource:line.price_source,
+      discountMode:line.discount_mode, discountAmount:line.discount_amount,
+      lineSubtotal:line.line_subtotal, taxAmount:line.tax_amount,
+      lineTotal:line.line_total, pricingTrace:line.pricing_trace_snapshot,
+    })),
+  });
+  if (!saved.ok) return saved;
+  if (!saved.groups.size) return {ok:true};
+  const context = orderContext({
+    customerMode:version.customer_mode_snapshot, customerId:version.customer_id,
+    warehouseId:version.warehouse_id, salesChannelId:version.sales_channel_id,
+    priceSelectionMode:version.price_selection_mode, currency:version.currency_code,
+  });
+  if (version.source_type !== 'MANUAL' || context.priceSelectionMode !== 'STANDARD'
+    || context.currency !== 'VND') return bad();
+  for (const group of saved.groups.values()) {
+    const {header,members} = group;
+    const price = amount(header.price?.finalUnitPriceMinor);
+    const basis = amount(header.basisTotalMinor);
+    if (price===null || basis===null || price*BigInt(header.bundleCount)!==basis
+      || !object(header.orderContext) || !equalContext(context,header.orderContext)
+      || header.warehouseId!==context.warehouseId
+      || !['INCLUSIVE','EXCLUSIVE'].includes(header.taxBasis)) return bad();
+    for (const {component,line} of members) {
+      const quantity = parseScaledDecimal(line.quantity,{allowZero:false});
+      const perBundle = parseScaledDecimal(component.quantityPerBundle,{allowZero:false});
+      const conversion = parseScaledDecimal(line.conversionToBase,{allowZero:false});
+      const rate = parseScaledDecimal(line.taxRate);
+      if (quantity===null || perBundle===null || conversion===null
+        || rate===null || rate>100n*SCALE || !UUID.test(component.baseVariantId??'')
+        || quantity!==perBundle*BigInt(header.bundleCount)
+        || parseScaledDecimal(line.baseQuantity)!==halfUp(quantity*conversion,SCALE)
+        || line.taxMode!==header.taxBasis) return bad();
+      const tax = taxAfterDiscount({
+        grossMinor:halfUp(quantity*amount(line.unitPrice),SCALE),
+        discountMinor:amount(line.discountAmount),taxMode:line.taxMode,taxRateScaled:rate,
+      });
+      if (!tax.ok || amount(line.lineSubtotal)!==tax.lineSubtotalMinor
+        || amount(line.taxAmount)!==tax.taxMinor || amount(line.lineTotal)!==tax.lineTotalMinor) return bad();
+    }
+  }
+  const totals = [0n,0n,0n,0n];
+  for (const line of lines) {
+    const amounts = [line.line_subtotal,line.discount_amount,line.tax_amount,line.line_total].map(amount);
+    if (amounts.some(value=>value===null) || amounts[0]-amounts[1]+amounts[2]!==amounts[3]) return bad();
+    amounts.forEach((value,index)=>{totals[index]+=value;});
+  }
+  if (!validateComboMoneyPrecision(...totals).ok
+    || [version.subtotal,version.discount_total,version.tax_total,version.total]
+      .map(amount).some((value,index)=>value!==totals[index])) return bad();
+  return {ok:true};
 }
 
 export function projectComboGroups(version) {
