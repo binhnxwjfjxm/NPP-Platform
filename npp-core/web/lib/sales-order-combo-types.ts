@@ -49,6 +49,11 @@ export type SalesOrderComboGroup = Omit<ComboQuote, 'components'> & {
   components: (ComboQuoteComponent & { lineId: string; lineTotal: string })[];
 };
 
+export type ComboSaleSearchOption = {
+  kind:'COMBO'; comboId:string; sku:string; name:string; unitName:string;
+  priceMinor:string|null; availableBundles:string|null; selectable:boolean; message:string|null; code:string|null;
+};
+
 export type ComboDraft = {
   key: string;
   sourceGroupId?: string;

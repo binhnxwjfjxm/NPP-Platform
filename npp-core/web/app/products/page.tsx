@@ -31,7 +31,7 @@ export default async function ProductsPage() {
     initialError = normalizeProductGatewayError(error).publicMessage;
   }
 
-  const catalogMode = comboCatalogMode();
+  const catalogMode = await comboCatalogMode(requestId);
   return (
     <ProductWorkspace
       initialProducts={initialProducts}
@@ -41,6 +41,8 @@ export default async function ProductsPage() {
       initialError={initialError}
       comboPreviewEnabled={catalogMode !== 'off'}
       comboCatalogOnly={catalogMode === 'catalog-only'}
+      comboImagesEnabled={catalogMode === 'preview'}
+      comboSalesEnabled={catalogMode === 'sales'}
     />
   );
 }

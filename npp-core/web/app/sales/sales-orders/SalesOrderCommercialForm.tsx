@@ -34,8 +34,8 @@ import {
 } from './sales-order-ui';
 import styles from './sales-orders.module.css';
 import SalesOrderComboEditor from './SalesOrderComboEditor';
-import type { ComboDraft, ComboOrderContext } from '../../../lib/sales-order-combo-types';
-import { initialComboDrafts, currentComboQuote } from '../../../lib/sales-order-combo-types';
+import type { ComboDraft, ComboOrderContext, ComboQuote, ComboSaleSearchOption } from '../../../lib/sales-order-combo-types';
+import { initialComboDrafts, currentComboQuote, comboContextKey } from '../../../lib/sales-order-combo-types';
 
 export type SalesOrderFormMode = 'create' | 'draft' | 'amendment' | 'manual-edit';
 
@@ -96,6 +96,7 @@ type Props = {
   products: Product[];
   canConfirm: boolean;
   comboPreviewEnabled?: boolean;
+  comboSalesEnabled?: boolean;
   canQuickCreateCustomer: boolean;
   canPriceOverride: boolean;
   canDiscountOverride: boolean;
@@ -609,7 +610,15 @@ export default function SalesOrderCommercialForm(props: Props) {
   const [comboDrafts, setComboDrafts] = useState<ComboDraft[]>(() => initialComboDrafts(version?.comboGroups));
   const [comboPending, setComboPending] = useState(false);
   const comboContext: ComboOrderContext = { customerMode, customerId: customerMode === 'WALK_IN' ? null : customerId, warehouseId, channelId: salesChannelId, priceSelectionMode, currency: 'VND' };
-  const comboEnabled = Boolean(props.comboPreviewEnabled && (props.mode === 'create' || props.mode === 'draft'));
+  const comboEnabled = Boolean(props.comboPreviewEnabled && (props.comboSalesEnabled || props.mode === 'create' || props.mode === 'draft'));
+  const [comboAddPending, setComboAddPending] = useState(false);
+  const comboAddPendingRef = useRef(false);
+  const [comboSearch, setComboSearch] = useState<{ key: string; rows: ComboSaleSearchOption[]; loading: boolean; error: string | null }>({ key: '', rows: [], loading: false, error: null });
+  const [comboChoice, setComboChoice] = useState<ComboSaleSearchOption | null>(null);
+  const [comboCount, setComboCount] = useState('1');
+  const comboContextSignature = comboContextKey(comboContext);
+  const latestComboContextRef = useRef(comboContextSignature);
+  latestComboContextRef.current = comboContextSignature;
   const comboStale = comboDrafts.some(group => !currentComboQuote(group, comboContext));
   const [expandedLineId, setExpandedLineId] = useState<string | null>(null);
   const [lineVariantChoices, setLineVariantChoices] = useState<Record<string, LineVariantChoiceState>>({});
@@ -629,7 +638,15 @@ export default function SalesOrderCommercialForm(props: Props) {
   const [skuSearchError, setSkuSearchError] = useState<string | null>(null);
   const [skuPreviewError, setSkuPreviewError] = useState<string | null>(null);
   const [skuSearchAttempt, setSkuSearchAttempt] = useState(0);
-  const [activeSkuIndex, setActiveSkuIndex] = useState(0);
+  const [activeSearchKey, setActiveSearchKey] = useState('');
+  const comboSearchKey = JSON.stringify([skuTerm.trim(), comboContextSignature, skuSearchAttempt]);
+  const comboRows = comboEnabled && comboSearch.key === comboSearchKey ? comboSearch.rows : [];
+  const readyForCombo = Boolean(warehouseId && salesChannelId && priceSelectionMode === 'STANDARD' && (customerMode === 'WALK_IN' || customerId));
+  const mixedSearch = [
+    ...comboRows.map(option => ({ kind: 'COMBO' as const, key: 'combo:' + option.comboId, option })),
+    ...skuResults.map(option => ({ kind: 'SKU' as const, key: 'sku:' + option.id, option })),
+  ].sort((a, b) => Number(b.option.sku.toLowerCase() === skuTerm.trim().toLowerCase()) - Number(a.option.sku.toLowerCase() === skuTerm.trim().toLowerCase()));
+  const activeSearchIndex = Math.max(0, mixedSearch.findIndex(row => row.key === activeSearchKey));
   const [quickOpen, setQuickOpen] = useState(false);
   const [quickCustomer, setQuickCustomer] = useState<QuickCustomerDraft>(() => ({
     code: autoCustomerCode(), name: '', phone: '', addressLine1: '',
@@ -1010,7 +1027,7 @@ export default function SalesOrderCommercialForm(props: Props) {
   useEffect(() => {
     const term = skuTerm.trim();
     const run = ++skuSearchRunRef.current;
-    setActiveSkuIndex(0);
+    setActiveSearchKey('');
     setSkuSearchError(null);
     setSkuPreviewError(null);
     if (term.length < MIN_PRODUCT_SEARCH_LENGTH || !warehouseId || !salesChannelId) {
@@ -1081,6 +1098,26 @@ export default function SalesOrderCommercialForm(props: Props) {
       controller.abort();
     };
   }, [customerId, customerMode, priceSelectionMode, pricingAt, salesChannelId, skuTerm, skuSearchAttempt, warehouseId]);
+
+  useEffect(() => {
+    if (!comboEnabled || skuTerm.trim().length < MIN_PRODUCT_SEARCH_LENGTH || !warehouseId || !salesChannelId || priceSelectionMode !== 'STANDARD' || (customerMode === 'EXISTING' && !customerId)) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setComboSearch({ key: comboSearchKey, rows: [], loading: true, error: null });
+      try {
+        const rows = await apiRequest<ComboSaleSearchOption[]>('/api/products/combos/sale-search', {
+          method: 'POST', signal: controller.signal,
+          body: JSON.stringify({ search: skuTerm.trim(), warehouseId, channelId: salesChannelId, customerId: customerMode === 'WALK_IN' ? null : customerId, limit: 12 }),
+        });
+        if (!controller.signal.aborted) setComboSearch({ key: comboSearchKey, rows, loading: false, error: null });
+      } catch (error) {
+        if (!controller.signal.aborted) setComboSearch({ key: comboSearchKey, rows: [], loading: false, error: error instanceof Error ? error.message : 'Không tìm được combo.' });
+      }
+    }, 180);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [comboEnabled, comboSearchKey, skuTerm, warehouseId, salesChannelId, priceSelectionMode, customerMode, customerId]);
+
+  useEffect(() => { setComboChoice(null); }, [comboContextSignature, skuTerm]);
 
   useEffect(() => {
     if (!entrySettings || !salesChannelId) return;
@@ -1251,16 +1288,54 @@ export default function SalesOrderCommercialForm(props: Props) {
     await repriceLines([split], pricingAt);
   }
 
+  async function addComboFromSearch(option: ComboSaleSearchOption, bundleCount = '1') {
+    if (!readyForCombo || comboPending || comboAddPendingRef.current || busy) return;
+    if (!/^[1-9]\d{0,13}$/.test(bundleCount)) return onError('Số bộ phải là số nguyên dương.');
+    const signature = comboContextSignature;
+    comboAddPendingRef.current = true;
+    setComboAddPending(true);
+    try {
+      const reviewed = await apiRequest<ComboQuote>('/api/products/combos/' + encodeURIComponent(option.comboId) + '/preview', {
+        method: 'POST',
+        body: JSON.stringify({ bundleCount, warehouseId, channelId: salesChannelId, customerId: comboContext.customerId }),
+      });
+      if (latestComboContextRef.current !== signature) return onError('Thông tin áp giá đã thay đổi. Chọn lại combo.');
+      setComboDrafts(current => [...current, { key: crypto.randomUUID(), bundleCount: reviewed.bundleCount, quote: reviewed, contextKey: signature }]);
+      setComboChoice(null);
+      setSkuTerm('');
+      setSkuResults([]);
+      markDirty();
+    } catch (error) {
+      onError(error instanceof Error ? error.message : 'Không thêm được combo.');
+    } finally {
+      comboAddPendingRef.current = false;
+      setComboAddPending(false);
+    }
+  }
+
+  function chooseCombo(option: ComboSaleSearchOption) {
+    if (!readyForCombo || comboPending || comboAddPendingRef.current || busy) return;
+    if (option.selectable) void addComboFromSearch(option);
+    else if (option.code === 'BASE_PRICE_NOT_FOUND') {
+      setComboChoice(option);
+      setComboCount('1');
+    }
+  }
+
   function handleSkuKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setActiveSkuIndex((current) => Math.min(current + 1, Math.max(0, skuResults.length - 1)));
+      setActiveSearchKey(mixedSearch[Math.min(activeSearchIndex + 1, Math.max(0, mixedSearch.length - 1))]?.key ?? '');
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      setActiveSkuIndex((current) => Math.max(0, current - 1));
-    } else if (event.key === 'Enter' && skuResults[activeSkuIndex]) {
+      setActiveSearchKey(mixedSearch[Math.max(0, activeSearchIndex - 1)]?.key ?? '');
+    } else if (event.key === 'Enter' && mixedSearch[activeSearchIndex]) {
       event.preventDefault();
-      void addSku(skuResults[activeSkuIndex]);
+      if (busy || comboAddPendingRef.current) return;
+      const row = mixedSearch[activeSearchIndex];
+      if (row.kind === 'COMBO') chooseCombo(row.option);
+      else void addSku(row.option);
     }
   }
 
@@ -1363,7 +1438,7 @@ export default function SalesOrderCommercialForm(props: Props) {
     if (deliveryMode === 'DELIVERY' && !deliveryExecutionMode) return 'Hãy chọn hình thức giao nhận';
     if (version?.comboSnapshotInvalid) return 'Dữ liệu combo đã lưu không đầy đủ. Hãy tải lại đơn.';
     if ((version?.comboGroups?.length || comboDrafts.length) && !comboEnabled) return 'Không thể sửa combo bằng màn hình này.';
-    if (comboPending || comboStale) return 'Hãy hoàn tất xem giá combo trước khi lưu.';
+    if (comboPending || comboAddPendingRef.current || comboStale) return 'Hãy hoàn tất xem giá combo trước khi lưu.';
     if (comboDrafts.length && priceSelectionMode !== 'STANDARD') return 'Combo phải sử dụng giá theo kênh bán hiện hành.';
     if (lines.length === 0 && comboDrafts.length === 0) return 'Đơn bán hàng phải có ít nhất một SKU hoặc combo';
     if (lines.some((line) => !parseScaled(line.quantity, false))) return 'Số lượng hàng hóa chưa hợp lệ';
@@ -1484,7 +1559,7 @@ export default function SalesOrderCommercialForm(props: Props) {
   }
 
   async function save(confirmAfter: boolean) {
-    if (confirmAfter && comboDrafts.length) return onError('Đơn combo chỉ được lưu nháp.');
+    if (confirmAfter && comboDrafts.length && !props.comboSalesEnabled) return onError('Đơn combo chỉ được lưu nháp.');
     const issue = validate();
     if (issue) return onError(issue);
     const noteValueAtSave = noteDraftRef.current.trim();
@@ -1566,6 +1641,9 @@ export default function SalesOrderCommercialForm(props: Props) {
       if (props.mode !== 'manual-edit') {
         committedDraftRef.current = savedOrder;
         const committedVersion = savedOrder.versions?.find((item) => item.status === 'draft');
+        if (committedVersion && (comboDrafts.length || version?.comboGroups?.length)) {
+          setComboDrafts(initialComboDrafts(committedVersion.comboGroups ?? []));
+        }
         const ids = new Map<string, string>();
         for (const savedLine of committedVersion?.lines ?? []) {
           const submitted = submittedLines[Number(savedLine.lineNumber) - 1];
@@ -1585,7 +1663,7 @@ export default function SalesOrderCommercialForm(props: Props) {
         savedOrder = await apiRequest<SalesOrder>(confirmPath, {
           method: 'POST',
           headers: { 'Idempotency-Key': requestConfirmKey },
-          body: JSON.stringify({}),
+          body: JSON.stringify(comboDrafts.length ? { expectedRevision: savedOrder.revision } : {}),
         });
         committedDraftRef.current = null;
       }
@@ -1797,21 +1875,37 @@ export default function SalesOrderCommercialForm(props: Props) {
                   <button type="button" className={styles.linkButton} onClick={() => setSkuSearchAttempt((current) => current + 1)}>Tải lại giá và tồn</button>
                 </p>
               )}
-              {skuResults.length > 0 && (
+              {comboSearch.key === comboSearchKey && comboSearch.loading && <span className={styles.searchStatus}>Đang tìm combo…</span>}
+              {comboSearch.key === comboSearchKey && comboSearch.error && <p role="alert" className={styles.priceNotice}>{comboSearch.error} <button type="button" className={styles.linkButton} onClick={() => setSkuSearchAttempt(current => current + 1)}>Tìm lại combo</button></p>}
+              {mixedSearch.length > 0 && (
                 <div className={styles.skuResults} role="listbox">
-                  {skuResults.map((option, index) => (
-                    <button type="button" key={option.id} className={index === activeSkuIndex ? styles.skuResultActive : styles.skuResult} disabled={!option.eligibility.selectable} onMouseDown={(event) => event.preventDefault()} onClick={() => void addSku(option)}>
+                  {mixedSearch.map((row, index) => {
+                    if (row.kind === 'COMBO') {
+                      const option = row.option;
+                      return <button type="button" key={row.key} data-testid={'sales-combo-search-' + option.comboId} className={index === activeSearchIndex ? styles.skuResultActive : styles.skuResult} disabled={busy || comboPending || comboAddPending || !readyForCombo || (!option.selectable && option.code !== 'BASE_PRICE_NOT_FOUND')} onMouseDown={event => event.preventDefault()} onClick={() => chooseCombo(option)}>
+                        <div><span>{option.name}</span><strong>Combo {option.sku}</strong><small>{option.unitName || 'Bộ'}</small></div>
+                        <div><b>{option.priceMinor !== null ? vnd(option.priceMinor) + ' / bộ' : 'Chưa có giá hiệu lực'}</b>{option.availableBundles !== null && <small>Khả dụng {option.availableBundles} bộ</small>}{option.message && <small className={styles.ineligible}>{option.message}</small>}{option.code === 'BASE_PRICE_NOT_FOUND' && <small>Chọn để kiểm tra giá theo số bộ</small>}</div>
+                      </button>;
+                    }
+                    const option = row.option;
+                    return <button type="button" key={row.key} className={index === activeSearchIndex ? styles.skuResultActive : styles.skuResult} disabled={busy || comboAddPending || !option.eligibility.selectable} onMouseDown={(event) => event.preventDefault()} onClick={() => void addSku(option)}>
                       <div><span>{option.productName}</span><strong>SKU {option.sku}</strong><small>{option.productCode}{option.variantName ? ` · ${option.variantName}` : ''}</small></div>
                       <div><b>{searchPriceText(option)}</b><small>{searchInventoryPrimary(option)}</small>{searchInventorySecondary(option) && <small>{searchInventorySecondary(option)}</small>}{option.barcode && <small>Barcode {option.barcode}</small>}{option.eligibility.message ? <small className={option.eligibility.selectable ? styles.eligible : styles.ineligible}>{option.eligibility.message}</small> : null}</div>
-                    </button>
-                  ))}
+                    </button>;
+                  })}
                 </div>
               )}
+              {comboChoice && <div className={styles.priceNotice}>
+                <strong>{comboChoice.sku} — {comboChoice.name}</strong>
+                <label>Số bộ<input aria-label="Số bộ cần kiểm tra giá" inputMode="numeric" value={comboCount} onChange={event => setComboCount(event.target.value)} disabled={comboAddPending || busy} /></label>
+                <button type="button" disabled={comboAddPending || busy} onClick={() => void addComboFromSearch(comboChoice, comboCount)}>Xem giá và thêm combo</button>
+                <button type="button" disabled={comboAddPending || busy} onClick={() => setComboChoice(null)}>Bỏ chọn</button>
+              </div>}
             </div>
-            <p className={styles.keyboardHint}>Gõ để tìm, ↑↓ để chọn, Enter để thêm. Giá được tính theo kênh bán, khách hàng, SKU, số lượng và thời điểm.</p>
+            <p className={styles.keyboardHint}>Gõ để tìm, ↑↓ để chọn, Enter để thêm. Giá được tính theo kênh bán, khách hàng, mã hàng, số lượng và thời điểm.</p>
           </section>
 
-          {comboEnabled && <SalesOrderComboEditor groups={comboDrafts} context={comboContext} disabled={busy} groupTotals={estimate.groupTotals}
+          {comboEnabled && <SalesOrderComboEditor groups={comboDrafts} context={comboContext} disabled={busy || comboAddPending} salesEnabled={props.comboSalesEnabled} groupTotals={estimate.groupTotals}
             onChange={groups => { setComboDrafts(groups); markDirty(); }} onPending={setComboPending} />}
           <section className={styles.orderLines} aria-label="Hàng hóa trong đơn">
             <header className={styles.lineTableHeader}><span>STT</span><span>Hàng hóa</span><span>ĐVT</span><span>SL</span><span>Đơn giá</span><span>CK</span><span>Thành tiền</span><span /></header>
@@ -2058,10 +2152,10 @@ export default function SalesOrderCommercialForm(props: Props) {
             )}
           </section>
           <section className={styles.taxSummary} aria-label="Tổng kết thuế và thanh toán">
-            <div><span>Tiền hàng theo giá cuối</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending) ? '—' : vnd(estimate.gross)}</strong></div>
-            <div><span>Chiết khấu</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending) ? '—' : `- ${vnd(estimate.discount)}`}</strong></div>
-            <div><span>Thuế sau phân bổ</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending) ? '—' : vnd(estimate.tax)}</strong></div>
-            <div className={styles.grandTotal}><span>Tổng thanh toán dự kiến</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending) ? 'Chưa đủ giá' : vnd(estimate.total)}</strong></div>
+            <div><span>Tiền hàng theo giá cuối</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending || comboAddPending) ? '—' : vnd(estimate.gross)}</strong></div>
+            <div><span>Chiết khấu</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending || comboAddPending) ? '—' : `- ${vnd(estimate.discount)}`}</strong></div>
+            <div><span>Thuế sau phân bổ</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending || comboAddPending) ? '—' : vnd(estimate.tax)}</strong></div>
+            <div className={styles.grandTotal}><span>Tổng thanh toán dự kiến</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending || comboAddPending) ? 'Chưa đủ giá' : vnd(estimate.total)}</strong></div>
           </section>
           <div className={styles.footerActions}>
             <button type="button" onClick={requestClose}>Đóng</button>
@@ -2070,7 +2164,7 @@ export default function SalesOrderCommercialForm(props: Props) {
             ) : (
               <>
                 <button type="button" className={styles.primaryButton} disabled={busy} onClick={() => void save(false)}>{busy ? 'Đang lưu…' : 'Lưu nháp'}</button>
-                {props.canConfirm && !comboDrafts.length && !version?.comboSnapshotInvalid && <button type="button" className={styles.confirmButton} disabled={busy} onClick={() => void save(true)}>Lưu và xác nhận</button>}
+                {props.canConfirm && (!comboDrafts.length || props.comboSalesEnabled) && !version?.comboSnapshotInvalid && <button type="button" className={styles.confirmButton} disabled={busy} onClick={() => void save(true)}>Lưu và xác nhận</button>}
               </>
             )}
           </div>

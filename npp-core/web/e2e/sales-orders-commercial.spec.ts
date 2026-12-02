@@ -528,19 +528,13 @@ test('lưu, mở lại, sửa và in ba combo thực cùng SKU bán lẻ', async
   const editor=dialog.getByTestId('sales-order-combo-editor');
   const groups=editor.getByTestId('sales-order-combo-group');
   for(let i=0;i<combos.length;i++){
-    await editor.getByLabel('Tìm combo',{exact:true}).fill(combos[i].sku);
-    const [searched]=await Promise.all([
-      page.waitForResponse(r=>{const url=new URL(r.url());return url.pathname==='/api/products/combos'&&url.searchParams.get('search')===combos[i].sku&&r.request().method()==='GET';}),
-      editor.getByRole('button',{name:'Tìm combo',exact:true}).click(),
-    ]);
-    expect(searched.ok(),await searched.text()).toBeTruthy();
-    const choice=editor.getByRole('combobox',{name:'Chọn combo',exact:true});
-    await expect(choice).toHaveValue(combos[i].id);
-    await expect(editor.getByLabel('Chọn combo',{exact:true})).toHaveValue(combos[i].id);
-    await editor.getByLabel('Số bộ',{exact:true}).fill(i===1?'2':'1');
+    await dialog.getByPlaceholder('Tên sản phẩm, mã hàng, SKU hoặc barcode').fill(combos[i].sku);
+    const choice=dialog.getByTestId('sales-combo-search-'+combos[i].id);
+    await expect(choice).toBeVisible();
+    await expect(choice).toBeEnabled();
     const [quoted]=await Promise.all([
       page.waitForResponse(r=>new URL(r.url()).pathname==='/api/products/combos/'+combos[i].id+'/preview'&&r.request().method()==='POST'),
-      editor.getByRole('button',{name:'Xem giá và thêm combo',exact:true}).click(),
+      choice.click(),
     ]);
     expect(quoted.ok(),await quoted.text()).toBeTruthy();
     const quote=(await quoted.json()).data;
@@ -551,6 +545,11 @@ test('lưu, mở lại, sửa và in ba combo thực cùng SKU bán lẻ', async
     expect(String(quote.price.finalUnitPriceMinor)).toBe(values[i]);
     await expect(groups).toHaveCount(i+1);
     await expect(groups.nth(i)).toContainText(combos[i].sku);
+    if(i===1){
+      await groups.nth(i).getByLabel('Số bộ combo 2',{exact:true}).fill('2');
+      await groups.nth(i).getByRole('button',{name:'Xem lại giá',exact:true}).click();
+      await expect(groups.nth(i)).not.toContainText('Chưa xác nhận giá');
+    }
   }
   await dialog.getByPlaceholder('Tên sản phẩm, mã hàng, SKU hoặc barcode').fill(sku);
   await dialog.getByRole('listbox').locator('button').filter({hasText:sku}).first().click();

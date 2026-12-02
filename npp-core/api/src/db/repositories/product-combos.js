@@ -67,6 +67,41 @@ export async function setCurrentRevision(client, { installationId, id, revision,
   await client.query('UPDATE shared.product_combos SET current_revision=$3, barcode=$4 WHERE installation_id=$1 AND id=$2', [installationId,id,revision,barcode]);
 }
 
+// Sellable physical capacity follows the same location/lot eligibility as
+// allocation (FEFO/FIFO). Warehouse holds are subtracted once, independently
+// of exact lot reservations already reflected in available_quantity.
+export async function listComboEligibleAvailability(client, {installationId,warehouseId,baseVariantIds,excludingSalesOrderId=null}) {
+  if (!baseVariantIds.length) return [];
+  return (await client.query(`
+    WITH requested AS (SELECT DISTINCT unnest($3::uuid[]) AS base_variant_id),
+    eligible AS (
+      SELECT b.base_variant_id, sum(b.available_quantity) AS available
+      FROM inventory.inventory_balances b
+      JOIN shared.warehouses w ON w.installation_id=b.installation_id AND w.id=b.warehouse_id AND w.is_active
+      LEFT JOIN shared.warehouse_locations l ON l.installation_id=b.installation_id AND l.warehouse_id=b.warehouse_id AND l.id=b.location_id
+      LEFT JOIN inventory.inventory_lots lot ON lot.installation_id=b.installation_id AND lot.id=b.lot_id
+      LEFT JOIN inventory.product_tracking_policies p ON p.installation_id=b.installation_id AND p.base_variant_id=b.base_variant_id
+      WHERE b.installation_id=$1 AND b.warehouse_id=$2 AND b.base_variant_id IN (SELECT base_variant_id FROM requested)
+        AND b.available_quantity>0
+        AND ((w.location_management_mode='UNMANAGED' AND b.location_id IS NULL)
+          OR (w.location_management_mode='MANAGED' AND b.location_id IS NOT NULL AND l.is_active AND l.location_type='storage'))
+        AND (COALESCE(p.lot_tracking_mode,'NONE')='NONE' OR b.lot_id IS NOT NULL)
+        AND (COALESCE(p.expiry_tracking_mode,'NONE')<>'REQUIRED' OR lot.expiry_date IS NOT NULL)
+        AND (lot.expiry_date IS NULL OR lot.expiry_date>=CURRENT_DATE)
+      GROUP BY b.base_variant_id
+    ), held AS (
+      SELECT d.base_variant_id,sum(d.reserved_base_quantity-d.allocated_base_quantity) AS quantity
+      FROM sales.sales_order_fulfillment_demands d
+      WHERE d.installation_id=$1 AND d.warehouse_id=$2 AND d.base_variant_id IN (SELECT base_variant_id FROM requested)
+        AND d.state='ACTIVE' AND ($4::uuid IS NULL OR d.sales_order_id<>$4::uuid)
+      GROUP BY d.base_variant_id
+    )
+    SELECT requested.base_variant_id,
+      greatest(COALESCE(eligible.available,0)-COALESCE(held.quantity,0),0)::numeric(30,12)::text AS available_quantity
+    FROM requested LEFT JOIN eligible USING(base_variant_id) LEFT JOIN held USING(base_variant_id)
+  `,[installationId,warehouseId,baseVariantIds,excludingSalesOrderId])).rows;
+}
+
 export async function listPriceItems(client, { installationId, id }) {
   return (await client.query('SELECT * FROM shared.product_combo_price_items WHERE installation_id=$1 AND combo_id=$2 ORDER BY price_list_id, created_at, id', [installationId,id])).rows;
 }

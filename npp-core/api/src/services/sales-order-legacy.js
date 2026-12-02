@@ -1,4 +1,5 @@
 import { hasComboLine } from './sales-order-combo-marker.js';
+import { companyComboSalesEnabled } from './company-combo-policy.js';
 import { comboLifecyclePreviewEnabled, retailComboConfirmationAllowed, validateComboConfirmation } from './sales-order-combo-draft.js';
 import * as repository from '../db/repositories/sales-order.js';
 import * as pricingService from './pricing.js';
@@ -1013,9 +1014,10 @@ export async function confirmSalesOrder(client, { requestContext, id, versionNum
   // Recheck under the order/version lock: an overlapping draft save cannot
   // turn an earlier ordinary-order check into permission to confirm a combo.
   if (lines.some(hasComboLine)) {
-    // Only the commercial wrapper opts into the test-only first confirm.
-    // Amendments remain blocked until execution unwind is covered.
-    if (!verifiedCombo || !comboLifecyclePreviewEnabled(requestContext) || loaded.order.status !== 'draft'
+    // The commercial wrapper owns stock-scope locking and execution unwind.
+    // Retail/test preview remains first-confirm only; Company release may
+    // confirm an amendment only after the canonical release guard succeeds.
+    if (!verifiedCombo || !comboLifecyclePreviewEnabled(requestContext) || (loaded.order.status !== 'draft' && !companyComboSalesEnabled(requestContext))
       || !await retailComboConfirmationAllowed(client, requestContext, version)) {
       return failure('COMBO_CONFIRM_LOCKED','Đơn có combo chưa được phép chốt.');
     }

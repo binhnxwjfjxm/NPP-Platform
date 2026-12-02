@@ -1,6 +1,7 @@
 import { IDEMPOTENCY_KEY_PATTERN } from '@npp/contracts';
 import { prepareComboDraftGroups, projectComboGroups, hasComboLine, comboLifecyclePreviewEnabled } from './sales-order-combo-draft.js';
 import { validateComboMoneyPrecision } from './product-combo-math.js';
+import { companyComboSalesEnabled } from './company-combo-policy.js';
 import * as legacy from './sales-order-legacy.js';
 import * as appliedPriceService from './sales-order-applied-price.js';
 import * as fulfillmentService from './sales-fulfillment.js';
@@ -931,7 +932,8 @@ export async function updateSalesOrderDraft(client, {
   if (!preserved.ok) return preserved;
   const prepared = await prepareCommercialPayload(client, {
     requestContext, payload: preserved.payload, sourceVersion,
-    allowCombo: before.salesOrder.status==='draft' && before.salesOrder.sourceType==='MANUAL' && sourceVersionNumber===null,
+    allowCombo: before.salesOrder.sourceType==='MANUAL' && (before.salesOrder.status==='draft' && sourceVersionNumber===null
+      || before.salesOrder.status==='confirmed' && companyComboSalesEnabled(requestContext)),
   });
   if (!prepared.ok) return prepared;
   const result = await legacy.updateSalesOrderDraft(client, {
@@ -967,6 +969,10 @@ export async function updateSalesOrderDraft(client, {
 export async function createSalesOrderAmendment(client, { requestContext, id, payload }) {
   const before = await getSalesOrder(client, { requestContext, id });
   if (!before.ok) return before;
+  const current=before.salesOrder.versions?.find(version=>String(version.versionNumber)===String(before.salesOrder.currentVersionNumber));
+  if (current?.comboSnapshotInvalid || (current?.comboGroups?.length && !companyComboSalesEnabled(requestContext))) {
+    return failure('COMBO_AMENDMENT_LOCKED','Chưa thể điều chỉnh đơn có combo. Hãy kiểm tra dữ liệu hoặc quyền mở bán combo.');
+  }
   const fromVersionNumber = Number(before.salesOrder.currentVersionNumber);
   const sourceExecutionMode = before.salesOrder.deliveryExecutionMode;
   const result = await legacy.createSalesOrderAmendment(client, { requestContext, id, payload });
@@ -1248,6 +1254,11 @@ export async function confirmSalesOrder(client, {
     targetVersion,
   });
   if (!transition.ok) return transition;
+  const previousVersion=existing.salesOrder.versions?.find(version=>String(version.versionNumber)===String(existing.salesOrder.currentVersionNumber));
+  const replacingCombo=existing.salesOrder.status==='confirmed' && Boolean(previousVersion?.comboGroups?.length || previousVersion?.comboSnapshotInvalid);
+  if (replacingCombo && (previousVersion.comboSnapshotInvalid || !companyComboSalesEnabled(requestContext) || !comboLifecyclePreviewEnabled(requestContext))) {
+    return failure('COMBO_AMENDMENT_LOCKED','Chưa thể xác nhận điều chỉnh đơn có combo.');
+  }
   const verified = await verifyDraftPricing(client, {
     requestContext,
     id,
@@ -1257,7 +1268,7 @@ export async function confirmSalesOrder(client, {
 
   // Keep the observed version and its catalog identity stable through demand
   // persistence. Catalog locks precede warehouse/SKU locks for combo orders.
-  if (verified.comboVerified) {
+  if (verified.comboVerified || replacingCombo) {
     if (expectedRevision != null && String(expectedRevision).trim() !== String(existing.salesOrder.revision)) {
       return failure('REVISION_CONFLICT', 'Đơn đã thay đổi. Hãy tải lại trước khi chốt.', true);
     }
@@ -1293,7 +1304,7 @@ export async function confirmSalesOrder(client, {
     id,
     versionNumber: resolvedVersion,
     idempotencyKey,
-    expectedRevision: verified.comboVerified ? expectedRevision ?? existing.salesOrder.revision : expectedRevision,
+    expectedRevision: verified.comboVerified || replacingCombo ? expectedRevision ?? existing.salesOrder.revision : expectedRevision,
     verifiedCombo: verified.comboVerified === true,
   });
   if (!result.ok) return result;

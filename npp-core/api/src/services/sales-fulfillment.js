@@ -1,4 +1,5 @@
 import * as repository from '../db/repositories/sales-fulfillment.js';
+import { listComboEligibleAvailability } from '../db/repositories/product-combos.js';
 import { COMBO_LINE_MARKER, comboLineTrace } from './sales-order-combo-marker.js';
 import { loadDemandHoldAvailability } from './sales-fulfillment-hold.js';
 import { replenishPendingHoldScopes, lockOrderStockScopes } from './sales-fulfillment-replenishment.js';
@@ -170,6 +171,7 @@ function normalizeInputRows(rows, requestContext) {
     }
     normalized.push(Object.freeze({
       salesOrderId: row.sales_order_id,
+      comboComponent: Boolean(combo),
       salesOrderVersionId: row.sales_order_version_id,
       salesOrderLineId: row.sales_order_line_id,
       lineNumber: Number(row.line_number),
@@ -337,7 +339,7 @@ export async function replaceSalesOrderFulfillmentDemand(client, {
 
   const allAllocations = [];
   for (const [, lines] of orderedGroups) {
-    const available = parseQuantity(await repository.getWarehouseAvailableQuantity(client, {
+    let available = parseQuantity(await repository.getWarehouseAvailableQuantity(client, {
       installationId: requestContext.installationId,
       warehouseId: lines[0].warehouseId,
       baseVariantId: lines[0].baseVariantId,
@@ -349,6 +351,12 @@ export async function replaceSalesOrderFulfillmentDemand(client, {
         'Warehouse availability could not be calculated',
         true,
       );
+    }
+    if (lines.some(line=>line.comboComponent)) {
+      const eligible=await listComboEligibleAvailability(client,{installationId:requestContext.installationId,warehouseId:lines[0].warehouseId,baseVariantIds:[lines[0].baseVariantId],excludingSalesOrderId:salesOrderId});
+      const sellable=parseQuantity(eligible[0]?.available_quantity);
+      if(sellable===null)return failure('FULFILLMENT_AVAILABILITY_INVALID','Không xác định được số hàng đủ điều kiện xuất kho',true);
+      if(sellable<available)available=sellable;
     }
     const allocated = allocateWarehouseDemand(lines, available, settings.allowBackorder);
     if (!allocated.ok) {

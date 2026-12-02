@@ -5,6 +5,8 @@ import { resolveComboCatalogMode, allowsComboCatalogRequest } from '../lib/combo
 const prod={nodeEnv:'production',vercelEnv:'production'};
 test('Production catalog trial is separate from local preview and can be disabled',()=>{
   assert.equal(resolveComboCatalogMode(prod),'catalog-only');
+  assert.equal(resolveComboCatalogMode({...prod,salesEnabled:true}),'sales');
+  assert.equal(resolveComboCatalogMode({...prod,salesEnabled:true,disabled:'true'}),'off');
   assert.equal(resolveComboCatalogMode({...prod,preview:'true'}),'catalog-only');
   assert.equal(resolveComboCatalogMode({...prod,disabled:'true'}),'off');
   assert.equal(resolveComboCatalogMode({nodeEnv:'production',vercelEnv:'preview',preview:'true'}),'off');
@@ -28,6 +30,8 @@ test('Production BFF allows inactive definitions and price setup, not activation
   assert.equal(allow('POST',['id','image'],{}),false);
   assert.equal(allowsComboCatalogRequest('off','GET',[]),false);
   assert.equal(allowsComboCatalogRequest('preview','POST',['id','preview'],{}),true);
+  assert.equal(allow('POST',['sale-search'],{}),false);
+  assert.equal(allowsComboCatalogRequest('sales','POST',['sale-search'],{}),true);
 });
 test('Catalog UI, gateway, image and sales use separate capability wiring',()=>{
   const read=p=>readFileSync(new URL(p,import.meta.url),'utf8');
@@ -37,9 +41,9 @@ test('Catalog UI, gateway, image and sales use separate capability wiring',()=>{
   assert.match(ui,/disabled=\{busy \|\| \(catalogOnly && row\.isActive\)\}[^>]*onClick=\{\(\)=>void run\(\(\)=>openPrices\(row\.id\)\)\}/);
   assert.match(ui,/catalogOnly && selected\.isActive !== false/);
   assert.match(read('../lib/product-gateway.ts'),/path = '\/api\/products\/combos\/catalog-trial' \+ path\.slice/);
-  assert.match(read('../app/api/products/combos/[[...segments]]/route.ts'),/requestProductCombo\([^\n]+catalogMode === 'catalog-only'\)/);
-  assert.match(read('../app/products/product-combo-workspace.tsx'),/catalogOnly \? <p>Ảnh combo/);
+  assert.match(read('../app/api/products/combos/[[...segments]]/route.ts'),/requestProductCombo\([^\n]+catalogMode === 'catalog-only', catalogMode === 'sales'\)/);
+  assert.match(read('../app/products/product-combo-workspace.tsx'),/!imagesEnabled \? <p>Ảnh combo/);
   assert.match(read('../app/api/products/combos/[[...segments]]/route.ts'),/allowsComboCatalogRequest\(catalogMode, method, segments, body\)/);
-  assert.match(read('../app/sales/sales-orders/page.tsx'),/comboPreviewEnabled=\{comboLotBPreviewEnabled\(\)\}/);
+  assert.match(read('../app/sales/sales-orders/page.tsx'),/comboSalesEnabled=\{mode==='sales'\}/);
   assert.match(read('../app/api/products/combo-images/route.ts'),/!comboLotBPreviewEnabled\(\)/);
 });

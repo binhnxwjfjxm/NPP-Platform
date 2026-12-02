@@ -12,6 +12,7 @@ import { listSalesOrderSkuInventoryPreviews } from '../db/repositories/sales-ord
 import { getSalesOrderSettings } from '../db/repositories/sales-order.js';
 import { parseScaledDecimal, formatScaledDecimal, halfUp, taxAfterDiscount } from './sales-order-commercial.js';
 import { computeComboAvailability, allocateComboPrice, validateComboMoneyPrecision } from './product-combo-math.js';
+import { parseHoldQuantity, formatHoldQuantity } from './sales-fulfillment-hold.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SKU = /^[A-Z0-9._-]{1,96}$/;
@@ -316,9 +317,12 @@ export async function previewCombo(client, { requestContext, id, payload }) {
   const context = { currencyCode: 'VND', priceAt, channelId: payload.channelId, customerId: payload.customerId, customerGroupId: payload.customerGroupId };
   const bundleCount = (count / SCALE).toString();
   const bundlePrice = await resolveComboPrice(client, { installationId, combo, payload: { ...context, quantity: bundleCount } });
-  if (!bundlePrice.ok) return bundlePrice;
+  if (!bundlePrice.ok) return bundlePrice.code==='BASE_PRICE_NOT_FOUND'
+    ? failure('BASE_PRICE_NOT_FOUND','Combo chưa có giá hiệu lực cho kênh bán và khách hàng tại thời điểm này') : bundlePrice;
   const inventory = await listSalesOrderSkuInventoryPreviews(client, { installationId, warehouseId, variantIds: current.components.map(row=>row.variantId) });
   const stockById = new Map(inventory.map(row=>[row.sales_variant_id,row]));
+  const eligible=await repo.listComboEligibleAvailability(client,{installationId,warehouseId,baseVariantIds:[...new Set(current.components.map(row=>row.baseVariantId))]});
+  const eligibleByBase=new Map(eligible.map(row=>[row.base_variant_id,row.available_quantity]));
   const stockInput = [];
   const priceInput = [];
   const snapshots = [];
@@ -332,7 +336,10 @@ export async function previewCombo(client, { requestContext, id, payload }) {
     if (lineQty >= QUANTITY_LIMIT || baseQty >= QUANTITY_LIMIT) return failure('COMBO_QUANTITY_OVERFLOW','Số lượng combo vượt giới hạn chứng từ');
     const reference = await pricing.resolvePrice(client, { installationId, payload: { ...context, variantId:row.variantId, quantity:formatScaledDecimal(lineQty) } });
     if (!reference.ok || reference.resolution?.finalUnitPriceMinor == null) return failure('COMBO_REFERENCE_PRICE_REQUIRED','Thiếu giá tham chiếu thành phần',{variantId:row.variantId});
-    stockInput.push({ ...row, availableBaseQuantity:String(stock.available_quantity) });
+    const aggregate=parseHoldQuantity(stock.available_quantity);
+    const sellable=parseHoldQuantity(eligibleByBase.get(row.baseVariantId)??'0');
+    if(aggregate===null||sellable===null)return failure('COMBO_STOCK_CONTEXT_INVALID','Không xác định được tồn kho thành phần',{variantId:row.variantId});
+    stockInput.push({ ...row, availableBaseQuantity:formatHoldQuantity(aggregate<sellable?aggregate:sellable) });
     priceInput.push({ ...row, referenceUnitPriceMinor:String(reference.resolution.finalUnitPriceMinor) });
     snapshots.push({ ...row, quantity:formatScaledDecimal(lineQty), baseQuantity:formatScaledDecimal(baseQty), referencePrice:reference.resolution });
   }
@@ -355,6 +362,37 @@ export async function previewCombo(client, { requestContext, id, payload }) {
     components: snapshot.components.map(row=>({ ...row, referencePrice:withoutTime(row.referencePrice) })),
   })).digest('hex');
   return { ok:true, preview:{ ...snapshot, availableBundles:availability.availableBundles, sufficientStock:BigInt(availability.availableBundles)>=BigInt(bundleCount), fingerprint } };
+}
+
+// Bounded, authenticated sales search. Catalog activation is independent of
+// price dates: keep active rows with unavailable prices visible, but never
+// invent a price or allow the browser to select a historical pricing instant.
+export async function searchCompanyComboSales(client, {requestContext,payload}) {
+  if (!object(payload) || Object.keys(payload).some(key=>!['search','warehouseId','channelId','customerId','limit'].includes(key))
+      || typeof payload.search!=='string' || !payload.search.trim() || payload.search.length>256
+      || !uuid(payload.warehouseId) || !uuid(payload.channelId)
+      || (payload.customerId!=null && !uuid(payload.customerId))
+      || !Number.isInteger(payload.limit??12) || (payload.limit??12)<1 || (payload.limit??12)>12) {
+    return failure('INVALID_COMBO_QUERY','Thông tin tìm combo không hợp lệ');
+  }
+  const {installationId}=requestContext;
+  if (!requestContext.scopes?.warehouseIds?.includes(payload.warehouseId)) return failure('WAREHOUSE_SCOPE_DENIED','Kho ngoài phạm vi được cấp');
+  const warehouse=await getWarehouseByIdForInstallation(client,{installationId,id:payload.warehouseId});
+  if (!warehouse?.is_active) return failure('WAREHOUSE_NOT_FOUND','Kho không còn hoạt động');
+  const found=await listCombos(client,{installationId,search:payload.search.trim(),limit:payload.limit??12,offset:0,activeOnly:true});
+  if (!found.ok) return found;
+  const combos=[];
+  for (const row of found.combos) {
+    const quoted=await previewCombo(client,{requestContext,id:row.id,payload:{warehouseId:payload.warehouseId,
+      channelId:payload.channelId,customerId:payload.customerId??null,bundleCount:'1'}});
+    combos.push({kind:'COMBO',comboId:row.id,sku:row.sku,name:row.name,unitName:row.unitName,
+      priceMinor:quoted.ok?quoted.preview.price.finalUnitPriceMinor:null,
+      availableBundles:quoted.ok?quoted.preview.availableBundles:null,
+      selectable:quoted.ok,
+      message:quoted.ok?null:quoted.message,
+      code:quoted.ok?null:quoted.code});
+  }
+  return {ok:true,combos};
 }
 
 // R2 is external to PostgreSQL. A verified object must exist before the image

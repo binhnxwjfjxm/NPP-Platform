@@ -152,7 +152,7 @@ export function orderBusinessStateKey(order: SalesOrder): string {
   ].join('|');
 }
 
-export default function SalesOrderWorkspace({ initialBootstrap, comboPreviewEnabled = false }: { initialBootstrap: SalesOrderBootstrap; comboPreviewEnabled?: boolean }) {
+export default function SalesOrderWorkspace({ initialBootstrap, comboPreviewEnabled = false, comboSalesEnabled = false }: { initialBootstrap: SalesOrderBootstrap; comboPreviewEnabled?: boolean; comboSalesEnabled?: boolean }) {
   const [orders, setOrders] = useState(() => sortOrdersByCreatedAt(initialBootstrap.salesOrders));
   const [selected, setSelected] = useState<SalesOrder | null>(null);
   const [loadingId, setLoadingId] = useState<string | null>(null);
@@ -784,6 +784,7 @@ export default function SalesOrderWorkspace({ initialBootstrap, comboPreviewEnab
           </section>
 
           <SalesOrderDetail
+            comboSalesEnabled={comboSalesEnabled}
             order={selected}
             busy={busy}
             canCreate={canCreate}
@@ -814,6 +815,7 @@ export default function SalesOrderWorkspace({ initialBootstrap, comboPreviewEnab
       {formMode && (
         <SalesOrderForm
            comboPreviewEnabled={comboPreviewEnabled}
+           comboSalesEnabled={comboSalesEnabled}
           mode={formMode}
           orderId={selected?.id}
           orderRevision={selected?.revision}

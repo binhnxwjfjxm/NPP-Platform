@@ -1373,9 +1373,31 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     // draft retains its two groups and expired allocation without repricing.
     const lotBFlag=process.env.NPP_COMBO_LOT_B_PREVIEW;
     const lotCFlag=process.env.NPP_COMBO_LOT_C_PREVIEW;
+    const companyFlag=process.env.NPP_COMPANY_COMBO_SALES_ENABLED;
     try {
-      process.env.NPP_COMBO_LOT_B_PREVIEW='true';
-      process.env.NPP_COMBO_LOT_C_PREVIEW='true';
+      // Exercise the actual Company release gate, not the earlier isolated
+      // Lot B/C preview flags. Retail still has its own independent test gate.
+      process.env.NPP_COMPANY_COMBO_SALES_ENABLED='true';
+      process.env.NPP_COMBO_LOT_B_PREVIEW='false';
+      process.env.NPP_COMBO_LOT_C_PREVIEW='false';
+      const searchPayload={search:'COMBO1',warehouseId:f.warehouseId,channelId:f.channel,customerId:f.customer};
+      const searchAt=receivedAt=>service.searchCompanyComboSales(pool,{requestContext:{...draftCtx,receivedAt},payload:searchPayload});
+      const saleSearch=await searchAt(START);
+      assert.equal(saleSearch.ok,true,JSON.stringify(saleSearch));
+      const saleRow=saleSearch.combos.find(row=>row.comboId===ids[0]);
+      assert.equal(saleRow?.priceMinor,'4190000');
+      assert.equal(saleRow?.selectable,true);
+      assert.equal(saleRow?.availableBundles,'1');
+      for(const time of [BEFORE,END]){
+        const result=await searchAt(time);
+        assert.equal(result.ok,true,JSON.stringify(result));
+        const row=result.combos.find(item=>item.comboId===ids[0]);
+        assert.equal(row?.selectable,false);
+        assert.equal(row?.priceMinor,null);
+        assert.equal(row?.code,'BASE_PRICE_NOT_FOUND');
+      }
+      const denied=await service.searchCompanyComboSales(pool,{requestContext:{...draftCtx,scopes:{...draftCtx.scopes,warehouseIds:[]}},payload:searchPayload});
+      assert.equal(denied.code,'WAREHOUSE_SCOPE_DENIED');
       const expiredContext={...draftCtx,receivedAt:END};
       const read=await orders.getSalesOrder(pool,{requestContext:expiredContext,id:lotCOrderId});
       const saved=read.salesOrder.versions.find(row=>row.status==='draft');
@@ -1489,10 +1511,13 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal((await quote(f.warehouseId)).preview.availableBundles,'1');
       await verifyComboDirectLifecycle({pool,config,f,draftCtx,transact,comboId:id,fullPayload});
       await verifyComboTripLifecycle({pool,config,server,f,draftCtx,transact,fullPayload});
+      process.env.NPP_COMBO_LOT_B_PREVIEW='true';
+      process.env.NPP_COMBO_LOT_C_PREVIEW='true';
       await verifyRetailComboCheckout({pool,config,f,draftCtx,transact,comboId:id,fullPayload});
     } finally {
       if(lotBFlag===undefined)delete process.env.NPP_COMBO_LOT_B_PREVIEW; else process.env.NPP_COMBO_LOT_B_PREVIEW=lotBFlag;
       if(lotCFlag===undefined)delete process.env.NPP_COMBO_LOT_C_PREVIEW; else process.env.NPP_COMBO_LOT_C_PREVIEW=lotCFlag;
+      if(companyFlag===undefined)delete process.env.NPP_COMPANY_COMBO_SALES_ENABLED; else process.env.NPP_COMPANY_COMBO_SALES_ENABLED=companyFlag;
       await pool.query('UPDATE shared.sales_order_settings SET allow_backorder=true WHERE installation_id=$1',[installationId]);
     }
 
