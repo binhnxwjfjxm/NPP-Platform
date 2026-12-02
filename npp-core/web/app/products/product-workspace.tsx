@@ -171,6 +171,7 @@ export default function ProductWorkspace({
   const [products, setProducts] = useState(initialProducts);
   const [categories, setCategories] = useState(initialCategories);
   const [brands, setBrands] = useState(initialBrands);
+  const [units, setUnits] = useState(initialUnits);
   const [variants, setVariants] = useState<ProductVariant[]>([]);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [search, setSearch] = useState('');
@@ -271,18 +272,35 @@ export default function ProductWorkspace({
     setError(errorValue instanceof Error ? errorValue.message : 'Không thể hoàn tất thao tác');
   }
 
+  async function openCombo(mode: 'list' | 'create') {
+    if (busy) return;
+    startWork();
+    try {
+      // The catalog tab and combo picker share saved units; also refresh to
+      // include edits from other sessions instead of trusting the page snapshot.
+      setUnits(await requestJson<UnitOfMeasure[]>('/api/units?limit=1000'));
+      setComboMode(mode);
+    } catch (errorValue) {
+      fail(errorValue);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function reloadAll() {
     startWork();
     try {
-      const [nextProducts, nextCategories, nextBrands, nextImages] = await Promise.all([
+      const [nextProducts, nextCategories, nextBrands, nextUnits, nextImages] = await Promise.all([
         requestAllProducts(),
         requestJson<ProductCategory[]>('/api/product-categories?limit=1000'),
         requestJson<ProductBrand[]>('/api/product-brands?limit=1000'),
+        requestJson<UnitOfMeasure[]>('/api/units?limit=1000'),
         requestJson<ProductImageIndex>('/api/products/images').catch(() => null),
       ]);
       setProducts(nextProducts);
       setCategories(nextCategories);
       setBrands(nextBrands);
+      setUnits(nextUnits);
       if (nextImages) {
         setImageBaseUrl(nextImages.baseUrl);
         setImageCodes(new Set(nextImages.codes));
@@ -626,8 +644,8 @@ export default function ProductWorkspace({
             <div className={styles.sectionHeader}>
               <div><h2>Sản phẩm</h2><p>{products.length} sản phẩm · {products.filter((item) => item.is_orderable).length} có thể đặt hàng</p></div>
               {comboPreviewEnabled ? <div className={styles.rowActions}>
-                <button type="button" className={styles.secondaryButton} onClick={() => setComboMode('list')} data-testid="list-combos-button">Danh sách combo</button>
-                <button type="button" className={styles.primaryButton} onClick={() => setComboMode('create')} data-testid="add-combo-button">Thêm combo</button>
+                <button type="button" className={styles.secondaryButton} disabled={busy} onClick={() => void openCombo('list')} data-testid="list-combos-button">Danh sách combo</button>
+                <button type="button" className={styles.primaryButton} disabled={busy} onClick={() => void openCombo('create')} data-testid="add-combo-button">Thêm combo</button>
                 <button type="button" className={styles.primaryButton} onClick={openProductCreate} data-testid="add-product-button">Thêm sản phẩm</button>
               </div> : <button type="button" className={styles.primaryButton} onClick={openProductCreate} data-testid="add-product-button">Thêm sản phẩm</button>}
             </div>
@@ -658,7 +676,7 @@ export default function ProductWorkspace({
             products={products}
             categories={categories}
             brands={brands}
-            units={initialUnits}
+            units={units}
             onProductsChanged={setProducts}
             imageBaseUrl={imageBaseUrl}
             imageCodes={imageCodes}
@@ -678,9 +696,9 @@ export default function ProductWorkspace({
           <div className={styles.tableWrapper}><table className={styles.table}><thead><tr><BusinessTableSequenceHeader /><th>Mã</th><th>Tên</th><th>Hiển thị bán hàng</th><th>Trạng thái</th><th></th></tr></thead><tbody>{brands.map((brand, rowIndex) => <tr key={brand.id} data-testid={`brand-row-${brand.code}`}><BusinessTableSequenceCell rowIndex={rowIndex} /><td><strong>{brand.code}</strong></td><td>{brand.name}</td><td>{brand.is_catalog_visible ? 'Có' : 'Không'}</td><td>{brand.is_active ? 'Đang sử dụng' : 'Ngừng sử dụng'}</td><td className={styles.rowActions}><button type="button" onClick={() => openBrandEdit(brand)}>Sửa</button><button type="button" disabled={busy} onClick={() => void patchBrandStatus(brand, !brand.is_active)}>{brand.is_active ? 'Ngừng sử dụng' : 'Đưa vào sử dụng'}</button></td></tr>)}</tbody></table></div>
         </section> : null}
 
-        {tab === 'units' ? <ProductUnitWorkspace initialProducts={products} initialUnits={initialUnits} selection={unitSelection} /> : null}
+        {tab === 'units' ? <ProductUnitWorkspace initialProducts={products} units={units} onUnitsChanged={setUnits} selection={unitSelection} /> : null}
 
-        {comboPreviewEnabled ? <ProductComboWorkspace mode={comboMode} units={initialUnits} catalogOnly={comboCatalogOnly} onClose={() => setComboMode(null)} /> : null}
+        {comboPreviewEnabled ? <ProductComboWorkspace mode={comboMode} units={units} catalogOnly={comboCatalogOnly} onClose={() => setComboMode(null)} /> : null}
 
         <Modal open={showVariantManager} title={selectedProduct ? `Quản lý SKU — ${selectedProduct.code}` : 'Quản lý SKU'} description="Quản lý SKU, đơn vị tính, quy đổi và mã vạch của sản phẩm." onClose={closeVariantManager} testId="variant-panel" size="large">
           <div className={styles.sectionHeader}>

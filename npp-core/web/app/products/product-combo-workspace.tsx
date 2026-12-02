@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { createIdempotencyKey } from '@npp/contracts';
 import Modal from '../components/modal';
 import ProductComboImageControl from './product-combo-image-control';
@@ -12,6 +12,7 @@ import layout from './product-combo-workspace.module.css';
 
 const PATH = '/api/products/combos';
 const PAGE_SIZE = 50;
+const COMPONENT_SEARCH_DELAY_MS = 250;
 const ADJUSTMENTS: Record<PriceAdjustmentType, string> = {
   FIXED_PRICE: 'Giá cố định', AMOUNT_DISCOUNT: 'Giảm theo số tiền', PERCENT_DISCOUNT: 'Giảm theo tỷ lệ',
   AMOUNT_MARKUP: 'Tăng theo số tiền', PERCENT_MARKUP: 'Tăng theo tỷ lệ',
@@ -59,8 +60,11 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
   const [selected, setSelected] = useState<ProductCombo | null>(null);
   const [form, setForm] = useState<Definition>(blankDefinition);
   const [componentTerm, setComponentTerm] = useState('');
-  const [options, setOptions] = useState<ComboComponentOption[]>([]);
-  const [searchedComponents, setSearchedComponents] = useState(false);
+  const [componentSearch, setComponentSearch] = useState<{ term: string | null; rows: ComboComponentOption[]; loading: boolean; error: string }>({term:null,rows:[],loading:false,error:''});
+  const [componentSearchOpen, setComponentSearchOpen] = useState(false);
+  const [componentSearchAttempt, setComponentSearchAttempt] = useState(0);
+  const [activeComponentIndex, setActiveComponentIndex] = useState(0);
+  const componentInputRef = useRef<HTMLInputElement>(null);
   const [reference, setReference] = useState<Record<string, PricingResolution>>({});
   const [referenceAt, setReferenceAt] = useState('');
   const [lists, setLists] = useState<PriceList[]>([]);
@@ -72,7 +76,12 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
   const [notice,setNotice] = useState('');
   const running = useRef(false);
   const pendingKeys = useRef(new Map<string,string>());
-  const validUnits = units.filter(row => row.is_active && !row.allows_fractional && ['COUNT','PACKAGE'].includes(row.unit_kind));
+  const validUnits = units.filter(row => row.is_active && row.allows_fractional === false && ['COUNT','PACKAGE'].includes(row.unit_kind));
+  const matchingOptions = componentSearch.term === componentTerm.trim() ? componentSearch.rows : [];
+  const options = matchingOptions.filter(row => !form.components.some(item => item.variantId === row.variantId));
+  const showComponentSearch = componentSearchOpen && form.components.length < 50;
+  const componentLoading = showComponentSearch && (componentSearch.term !== componentTerm.trim() || componentSearch.loading);
+  const componentSearchError = componentSearch.term === componentTerm.trim() ? componentSearch.error : '';
   const canSave = Boolean((!catalogOnly || (!form.isActive && (!selected || selected.isActive === false))) && form.name.trim() && /^[A-Za-z0-9._-]{1,96}$/.test(form.sku.trim()) && form.unitId && form.taxBasis &&
     form.components.length > 0 && form.components.every(row => positiveQuantity(row.quantityPerBundle)));
 
@@ -94,8 +103,12 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
     return result;
   }
   function clearReference() { setReference({}); setReferenceAt(''); }
+  function resetComponentSearch() {
+    setComponentTerm(''); setComponentSearchOpen(false); setActiveComponentIndex(0);
+    setComponentSearch({term:null,rows:[],loading:false,error:''});
+  }
   function startCreate() {
-    setSelected(null); setForm(blankDefinition()); setOptions([]); setSearchedComponents(false); setComponentTerm(''); clearReference(); setScreen('definition');
+    setSelected(null); setForm(blankDefinition()); resetComponentSearch(); clearReference(); setScreen('definition');
   }
   async function loadRows(term: string, nextOffset: number) {
     const data = await json<ProductCombo[]>(PATH + '?' + new URLSearchParams({ search:term, limit:String(PAGE_SIZE), offset:String(nextOffset) }));
@@ -115,16 +128,50 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
     if (catalogOnly && combo.isActive !== false) throw new Error('Combo đang kinh doanh, không được sửa trong đợt thiết lập thử.');
     setSelected(combo);
     setForm({ sku:combo.sku, name:combo.name, barcode:combo.barcode ?? '', unitId:combo.unitId, taxBasis:combo.taxBasis, isActive:combo.isActive, components:displayComponents(combo.components) });
-    setOptions([]); setSearchedComponents(false); setComponentTerm(''); clearReference(); setScreen('definition');
+    resetComponentSearch(); clearReference(); setScreen('definition');
   }
-  async function loadOptions() {
-    setOptions(await json<ComboComponentOption[]>(PATH + '/components?' + new URLSearchParams({ search:componentTerm.trim(), limit:'50' })));
-    setSearchedComponents(true);
-  }
+  useEffect(() => {
+    const term=componentTerm.trim();
+    if (mode===null || screen!=='definition' || !showComponentSearch) return;
+    const controller=new AbortController();
+    setComponentSearch({term,rows:[],loading:true,error:''});
+    setActiveComponentIndex(0);
+    const timer=window.setTimeout(async()=>{
+      try {
+        const rows=await json<ComboComponentOption[]>(PATH+'/components?'+new URLSearchParams({search:term,limit:'50'}),{signal:controller.signal});
+        if (!controller.signal.aborted) setComponentSearch({term,rows,loading:false,error:''});
+      } catch (cause) {
+        if (!controller.signal.aborted) setComponentSearch({term,rows:[],loading:false,error:cause instanceof Error?cause.message:'Không tìm được hàng hóa.'});
+      }
+    },COMPONENT_SEARCH_DELAY_MS);
+    return ()=>{window.clearTimeout(timer);controller.abort();};
+  },[mode,screen,componentTerm,showComponentSearch,componentSearchAttempt]);
+  const activeComponentId=options[activeComponentIndex]?.variantId;
+  useEffect(()=>{
+    if (showComponentSearch && activeComponentId) document.getElementById('combo-component-option-'+activeComponentId)?.scrollIntoView({block:'nearest'});
+  },[showComponentSearch,activeComponentId]);
   function addComponent(row: ComboComponentOption) {
     if (form.components.some(item => item.variantId === row.variantId) || form.components.length >= 50) return;
-    setForm(current => ({ ...current, components:[...current.components,{ ...row, quantityPerBundle:'1' }] }));
+    setForm(current => current.components.some(item=>item.variantId===row.variantId)||current.components.length>=50
+      ? current : ({ ...current, components:[...current.components,{ ...row, quantityPerBundle:'1' }] }));
+    componentInputRef.current?.focus();
+    resetComponentSearch();
     clearReference();
+  }
+  function handleComponentKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    // Composition shortcuts belong to the input method, not the picker.
+    // Prevent Escape from bubbling to the modal's window-level close handler.
+    if (event.nativeEvent.isComposing || event.keyCode===229) {event.stopPropagation();return;}
+    if (event.key==='Escape' && showComponentSearch) {
+      event.preventDefault(); event.stopPropagation(); setComponentSearchOpen(false);
+    } else if (event.key==='ArrowDown' || event.key==='ArrowUp') {
+      if (form.components.length>=50) return;
+      event.preventDefault();
+      if (!showComponentSearch) {setComponentSearchOpen(true);setActiveComponentIndex(0);return;}
+      setActiveComponentIndex(current=>Math.max(0,Math.min(options.length-1,current+(event.key==='ArrowDown'?1:-1))));
+    } else if (event.key==='Enter' && showComponentSearch && !componentLoading && options[activeComponentIndex]) {
+      event.preventDefault(); addComponent(options[activeComponentIndex]);
+    }
   }
   function changeQuantity(id: string, value: string) {
     setForm(current => ({ ...current, components:current.components.map(row => row.variantId === id ? {...row,quantityPerBundle:value}:row) }));
@@ -231,18 +278,28 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
             <label>Mã combo<input data-testid="combo-code" maxLength={96} value={form.sku} disabled={Boolean(selected)||busy} onChange={event=>field('sku',event.target.value)} /></label>
             <label>Tên combo<input data-testid="combo-name" maxLength={256} value={form.name} onChange={event=>field('name',event.target.value)} /></label>
             <label>Mã vạch<input maxLength={128} value={form.barcode} onChange={event=>field('barcode',event.target.value)} /></label>
-            <label>Đơn vị bộ<select data-testid="combo-unit" value={form.unitId} onChange={event=>field('unitId',event.target.value)}><option value="">Chọn đơn vị</option>{validUnits.map(row=><option key={row.id} value={row.id}>{row.code} — {row.name}</option>)}</select></label>
+            <label>Đơn vị bộ<select data-testid="combo-unit" value={form.unitId} onChange={event=>field('unitId',event.target.value)}><option value="">Chọn đơn vị</option>{validUnits.map(row=><option key={row.id} value={row.id}>{row.code} — {row.name}</option>)}</select><small>Chỉ hiển thị đơn vị đang hoạt động, loại Đếm hoặc Bao gói, không cho phép số lẻ. Thêm hoặc sửa tại Đơn vị và quy đổi.</small></label>
             <label>Cơ sở giá<select data-testid="combo-tax" value={form.taxBasis} onChange={event=>field('taxBasis',event.target.value)}><option value="">Chọn cơ sở giá</option><option value="INCLUSIVE">Giá đã gồm thuế</option><option value="EXCLUSIVE">Giá chưa gồm thuế</option></select></label>
-            <label>Trạng thái<select value={form.isActive?'active':'inactive'} onChange={event=>setForm(current=>({...current,isActive:event.target.value==='active'}))}><option value="inactive">Ngừng kinh doanh</option><option value="active" disabled={catalogOnly}>Đang kinh doanh</option></select></label>
+            {catalogOnly ? <label>Trạng thái<input readOnly value="Chưa mở bán (thiết lập thử)" /><small>Vẫn lưu được combo và giá. Chức năng bán hàng sẽ mở sau khi nghiệm thu.</small></label> : <label>Trạng thái<select value={form.isActive?'active':'inactive'} onChange={event=>setForm(current=>({...current,isActive:event.target.value==='active'}))}><option value="inactive">Ngừng kinh doanh</option><option value="active">Đang kinh doanh</option></select></label>}
           </div>
         </fieldset>
         {catalogOnly ? <p>Ảnh combo sẽ mở sau khi nghiệm thu kho ảnh.</p> : <ProductComboImageControl key={selected?.id ?? 'new'} combo={selected} busy={busy} run={run}
           onSaved={combo=>{setSelected(combo);setRows(current=>current.map(row=>row.id===combo.id?combo:row));setNotice('Đã cập nhật ảnh combo');}} />}
         <fieldset disabled={busy} className={layout.section}><legend>Thành phần trong một bộ</legend>
-          <form className={layout.actions} onSubmit={event=>{event.preventDefault();void run(loadOptions);}}><label>Tìm mã hàng, tên hoặc mã vạch<input type="search" data-testid="combo-component-search" value={componentTerm} maxLength={256} onChange={event=>{setComponentTerm(event.target.value);setOptions([]);setSearchedComponents(false);}} /></label><button type="submit" className={styles.secondaryButton}>Tìm hàng</button></form>
-          {searchedComponents && options.length===0?<p>Không tìm thấy hàng phù hợp.</p>:null}
-          {options.length===50?<small>Đang hiển thị 50 kết quả đầu. Nhập mã hàng hoặc tên cụ thể hơn để tìm tiếp.</small>:null}
-          {options.length?<div className={layout.options}>{options.map(row=><button key={row.variantId} type="button" disabled={form.components.some(item=>item.variantId===row.variantId)||form.components.length>=50} className={styles.secondaryButton} onClick={()=>addComponent(row)}>{row.sku} — {row.name} ({row.unitName})</button>)}</div>:null}
+          <div className={layout.componentSearch} onBlur={event=>{if (!event.currentTarget.contains(event.relatedTarget)) setComponentSearchOpen(false);}}>
+            <label htmlFor="combo-component-input">Tìm mã hàng, tên hoặc mã vạch</label>
+            <input id="combo-component-input" ref={componentInputRef} type="search" role="combobox" aria-autocomplete="list" aria-expanded={showComponentSearch} aria-controls={showComponentSearch ? "combo-component-results" : undefined}
+              aria-activedescendant={showComponentSearch && options[activeComponentIndex] ? 'combo-component-option-'+options[activeComponentIndex].variantId : undefined}
+              data-testid="combo-component-search" autoComplete="off" placeholder="Nhập để tìm hàng..." value={componentTerm} maxLength={256} disabled={form.components.length>=50}
+              onFocus={()=>setComponentSearchOpen(true)} onClick={()=>setComponentSearchOpen(true)} onChange={event=>{setComponentTerm(event.target.value);setActiveComponentIndex(0);setComponentSearchOpen(true);setComponentSearch({term:null,rows:[],loading:false,error:''});}} onKeyDown={handleComponentKeyDown} />
+            {showComponentSearch ? <div className={layout.componentDropdown}>
+              {componentLoading ? <p role="status">Đang tìm hàng…</p> : componentSearchError ? <div role="alert">{componentSearchError} <button type="button" onClick={()=>{componentInputRef.current?.focus();setComponentSearchAttempt(value=>value+1);}}>Thử lại</button></div> : !options.length ? <p role="status">{matchingOptions.length?'Các hàng phù hợp đã có trong combo.':'Không tìm thấy hàng phù hợp.'}</p> : null}
+              <div id="combo-component-results" role="listbox" aria-label="Hàng hóa phù hợp" className={layout.options} aria-busy={componentLoading}>
+                {options.map((row,index)=><button key={row.variantId} id={'combo-component-option-'+row.variantId} type="button" role="option" aria-selected={index===activeComponentIndex} tabIndex={-1} onMouseDown={event=>event.preventDefault()} onClick={()=>addComponent(row)}><strong>{row.sku}</strong> — {row.name} ({row.unitName})</button>)}
+              </div>
+              {matchingOptions.length===50?<small>Đang hiển thị 50 kết quả đầu. Nhập cụ thể hơn để tìm tiếp.</small>:null}
+            </div>:null}
+          </div>
           <div className={styles.tableWrapper}><table className={layout.table}><thead><tr><th>Mã / Tên hàng</th><th>ĐVT</th><th>SL / bộ</th><th>Giá tham chiếu</th><th>Thành tiền</th><th></th></tr></thead><tbody>
             {form.components.map(row=><tr key={row.variantId}><td>{row.sku}<br />{row.name}</td><td>{row.unitName}</td><td><input aria-label={'Số lượng '+row.sku} inputMode="decimal" value={row.quantityPerBundle} onChange={event=>changeQuantity(row.variantId,event.target.value)} /></td><td>{reference[row.variantId]?money(reference[row.variantId].finalUnitPriceMinor):'—'}</td><td>{reference[row.variantId]?money(reference[row.variantId].lineTotalMinor):'—'}</td><td><button type="button" className={styles.secondaryButton} aria-label={'Bỏ '+row.sku} onClick={()=>{setForm(current=>({...current,components:current.components.filter(item=>item.variantId!==row.variantId)}));clearReference();}}>Bỏ</button></td></tr>)}
             {!form.components.length?<tr><td colSpan={6}>Chưa chọn thành phần</td></tr>:null}
