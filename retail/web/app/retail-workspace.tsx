@@ -3,7 +3,7 @@ import { createIdempotencyKey } from '@npp/contracts';
 import { clearRetailLocalDraft, readRetailLocalDraft, writeRetailLocalDraft, validRetailDraftIdentity, type RetailLocalDraft } from '../lib/retail-local-draft';
 import { enqueueRetailDraftIntent, readRetailDraftIntent, updateRetailDraftIntent, validRetailDraftIntent, type RetailDraftIntent } from '../lib/retail-draft-outbox';
 import { activeDraftRevision, retailSavedCartMatches, draftMatchesRetailContext, draftMatchesQueuedIntent, projectedRetailDraftTotal, sameSavedDraft } from '../lib/retail-order-consistency.mjs';
-import { retailComboContextKey, retailComboQuoteCurrent, retailComboSelection, currentRetailOrderVersion, splitRetailSavedVersion, comboCartFromSavedGroup, matchRetailComboGroups, type RetailComboCartFacts, type RetailSavedComboGroup } from '../lib/retail-combo-cart.mjs';
+import { retailComboContextKey, retailComboQuoteCurrent, retailComboSelection, currentRetailOrderVersion, splitRetailSavedVersion, comboCartFromSavedGroup, matchRetailComboGroups, rebaseRetailComboCart, type RetailComboCartFacts, type RetailSavedComboGroup } from '../lib/retail-combo-cart.mjs';
 import { RetailComboPicker, type RetailComboOption } from './retail-combo-picker';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { PrinterSettingsPanel } from './printer-settings-panel';
@@ -672,7 +672,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
                 return;
             }
             if (revision !== held.draftRevision && !window.confirm('Đơn trên Công Ty đã thay đổi sau khi lưu trên máy. Tiếp tục có thể thay thế nội dung hiện tại bằng giỏ khôi phục. Bạn có chắc không?')) return;
-            bindSavedComboCart(latest, cart);
+            if (revision === held.draftRevision && isSavedCartCurrent(latest)) bindSavedComboCart(latest, cart);
+            else prepareLocalComboRebase(latest)();
             setOrder(latest);
             setDeviceDraftHold(null);
             setDraftSaveError(null);
@@ -697,6 +698,21 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             return line.combo && groupId && line.combo.sourceGroupId !== groupId
                 ? { ...line, combo: { ...line.combo, sourceGroupId: groupId } } : line;
         }));
+    }
+    // Validate the canonical version before discarding a queued operation.
+    // Strict ACK binding is intentionally not used for a partial conflict.
+    function prepareLocalComboRebase(saved: Order) {
+        if (!savedOrderHasCombo(saved) && !cart.some(line => line.combo)) return () => {};
+        const version = currentRetailOrderVersion(saved);
+        const split = version && splitRetailSavedVersion(version);
+        if (!split) throw new Error('Dữ liệu nhóm combo của Công Ty chưa đầy đủ; chưa thể đồng bộ lại.');
+        const savedKey = retailComboContextKey(saved.warehouseId, saved.customerMode, saved.customerId);
+        return () => {
+            setCart(current => rebaseRetailComboCart(split.groups, current, comboContextKey, savedKey));
+            // Removing a stale quote does not change row ID/count/context.
+            // Explicitly restart the quote effect before scheduling a save.
+            setPriceRetryEpoch(value => value + 1);
+        };
     }
     async function acknowledgeDraftIntent(intent: RetailDraftIntent, saved: Order) {
         if (!intentMatchesCompanyDraft(saved, intent)) return false;
@@ -847,6 +863,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             if (keepLocal && !window.confirm(
                 'Đơn đã thay đổi trên Công Ty. Giữ giỏ trên máy sẽ thay nội dung phiên bản mới. Bạn xác nhận tiếp tục?'
             )) return;
+            const rebaseLocal = keepLocal ? prepareLocalComboRebase(latest) : null;
+            const companyCart = keepLocal ? null : cartFromOrder(latest);
             await updateRetailDraftIntent(deviceDraftUserId, intent.idempotencyKey, 'discard');
             forgetAbandonedDraftKey(intent);
             draftOutboxRef.current = null;
@@ -854,13 +872,13 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             setDeviceDraftHold(null);
             setOrder(latest);
             if (keepLocal) {
-                bindSavedComboCart(latest, cart);
+                rebaseLocal?.();
                 lastDraftFingerprint.current = '';
                 setDraftSaveError(null);
                 setDraftSyncEpoch((value) => value + 1);
                 setNotice('Đã chọn giữ giỏ trên máy. Công Ty sẽ kiểm tra lại giá, tồn và phiên bản khi lưu.');
             } else {
-                setCart(cartFromOrder(latest));
+                setCart(companyCart ?? []);
                 setManualPrices(manualPricesFromOrder(latest));
                 setCustomerMode(latest.customerMode);
                 setCustomerId(latest.customerId);
@@ -1107,6 +1125,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
                 && !window.confirm('Đơn nháp đã được sửa ở nơi khác. Lưu lại sẽ thay thế nội dung đang có trên Công Ty bằng giỏ hàng trên máy này. Bạn có muốn tiếp tục?')) {
                 return;
             }
+            if (alreadySaved) bindSavedComboCart(latest, cart);
+            else prepareLocalComboRebase(latest)();
             setOrder(latest);
             lastDraftFingerprint.current = alreadySaved ? currentDraftFingerprint : '';
             setDraftSaveError(null);

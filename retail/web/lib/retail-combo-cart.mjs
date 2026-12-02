@@ -117,6 +117,39 @@ export function matchRetailComboGroups(groups, cart) {
   return bindings;
 }
 
+// Explicit operator-selected conflict recovery is different from strict ACK.
+// Keep existing identity only when it still belongs to the same combo. A
+// deleted/replaced group must be quoted anew, never reuse a historic snapshot
+// as the quote for a new group. Do not assign another actor's group by SKU.
+export function rebaseRetailComboCart(groups, cart, localContextKey, savedContextKey) {
+  const byId = new Map(groups.map(group => [group.groupId, group]));
+  const used = new Set();
+  return cart.map(row => {
+    if (!row.combo?.sourceGroupId) return row;
+    const facts = row.combo;
+    const group = byId.get(facts.sourceGroupId);
+    if (!group || group.comboId !== facts.comboId || used.has(group.groupId)) {
+      return { ...row, combo: { kind: 'COMBO', comboId: facts.comboId } };
+    }
+    used.add(group.groupId);
+    const quote = retailComboQuoteCurrent(row, localContextKey);
+    // A count or context change forces the Company to resolve a fresh quote.
+    // Keep the valid group ID, but never trust the old preview for the change.
+    if (row.quantity !== group.bundleCount || localContextKey !== savedContextKey) {
+      return { ...row, combo: { kind: 'COMBO', comboId: facts.comboId, sourceGroupId: group.groupId } };
+    }
+    // An unchanged group is reconstructed from its saved price on the server.
+    // A changed saved fingerprint cannot be overwritten with the old price.
+    // Recreate this group using the current Company quote instead.
+    if (!quote || quote.fingerprint !== group.fingerprint
+        || quote.unitPriceMinor !== group.price.finalUnitPriceMinor
+        || quote.totalMinor !== group.totals.total) {
+      return { ...row, combo: { kind: 'COMBO', comboId: facts.comboId } };
+    }
+    return row;
+  });
+}
+
 export function retailComboPayloadMatchesCart(payload, snapshot) {
   const rows = snapshot.cart.filter(row => row.combo !== undefined);
   if (!rows.length) return payload.comboGroups === undefined

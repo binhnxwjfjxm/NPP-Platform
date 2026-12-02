@@ -12,4 +12,5 @@ export declare function currentRetailOrderVersion<T>(order: {currentVersionNumbe
 export declare function splitRetailSavedVersion<T>(version: {lines?: T[]; comboGroups?: RetailSavedComboGroup[]; comboSnapshotInvalid?: boolean} | undefined, fallbackLines?: T[]): {groups: RetailSavedComboGroup[]; looseLines: T[]} | null;
 export declare function comboCartFromSavedGroup(group: RetailSavedComboGroup, contextKey: string): RetailComboCartRow;
 export declare function matchRetailComboGroups(groups: RetailSavedComboGroup[], cart: {id: string; quantity: string; combo?: RetailComboCartFacts}[]): Map<string, string> | null;
+export declare function rebaseRetailComboCart<T extends {id: string; quantity: string; combo?: RetailComboCartFacts}>(groups: RetailSavedComboGroup[], cart: T[], localContextKey: string, savedContextKey: string): T[];
 export declare function retailComboPayloadMatchesCart(payload: Record<string, unknown>, snapshot: {warehouseId: string; customerMode: string; customerId: string; cart: {id: string; quantity: string; combo?: RetailComboCartFacts}[]}): boolean;
