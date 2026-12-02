@@ -426,9 +426,12 @@ async function verifyComboDirectLifecycle({pool,config,f,draftCtx,transact,combo
   assert.equal((await settle(pickedUp.order,4610000,'PICKUP','2026-12-07T05:00:00Z')).settlementStatus,'paid');
   assert.equal(await balance(),0);
 
-  const costContext=fresh('2026-12-08T02:00:00Z');
+  // Business dates above are deterministic fixtures. Rebuild start/end
+  // are actual wall-clock execution timestamps, not business dates.
+  const costContext=fresh(new Date().toISOString());
   const rebuilt=await check(client=>rebuildCosting(client,{requestContext:costContext,idempotencyKey:key('cost'),payload:{warehouseIds:[warehouseId]}}));
   assert.equal(rebuilt.run.methodVersion,'MWA_V1');
+  assert.ok(Date.parse(rebuilt.run.completedAt)>=Date.parse(rebuilt.run.startedAt));
   const filters={from:'2026-12-06',to:'2026-12-07',warehouseId};
   const report=await grossMarginReport(pool,costContext,filters,[warehouseId]);
   assert.deepEqual(report.exceptions,[],JSON.stringify(report.exceptions));
