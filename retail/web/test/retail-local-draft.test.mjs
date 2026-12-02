@@ -128,3 +128,24 @@ test('khôi phục không được tự tạo/chốt đơn; chỉ đánh dấu �
   assert.match(store, /tx\.oncomplete = \(\) => resolve\(\)/);
   assert.doesNotMatch(store.slice(store.indexOf('export type RetailLocalDraft'), store.indexOf('const DATABASE_NAME')), /token|paymentMethod|password|sessionCookie|Authorization/i);
 });
+
+test('Combo giữ mã nhóm, dấu giá và định danh riêng trong bản nháp thiết bị', async () => {
+  const { retailComboContextKey } = await import('../lib/retail-combo-cart.mjs');
+  const id = '11111111-1111-4111-8111-111111111111';
+  const comboId = '22222222-2222-4222-8222-222222222222';
+  const groupId = '33333333-3333-4333-8333-333333333333';
+  const ordinary = example();
+  const combo = { ...ordinary.cart[0], id: 'combo:' + id, productName: 'Combo thử',
+    quantity: '1', combo: { kind: 'COMBO', comboId, sourceGroupId: groupId, quote: {
+      contextKey: retailComboContextKey(ordinary.warehouseId, ordinary.customerMode, ordinary.customerId),
+      bundleCount: '1', fingerprint: 'a'.repeat(64), unitPriceMinor: '4190000', totalMinor: '4190000',
+      availableBundles: null, unwanted: 'must not persist',
+    } } };
+  const stored = sanitizeRetailLocalDraft({ ...ordinary, cart: [...ordinary.cart, combo], manualPrices: { [combo.id]: '1' } });
+  assert.equal(stored.cart[1].combo.sourceGroupId, groupId);
+  assert.equal(stored.cart[1].combo.quote.fingerprint, 'a'.repeat(64));
+  assert.equal(stored.cart[1].combo.quote.unwanted, undefined);
+  assert.deepEqual(stored.manualPrices, {});
+  assert.equal(sanitizeRetailLocalDraft({ ...ordinary, cart: [{ ...combo, combo: undefined }] }), null);
+  assert.equal(sanitizeRetailLocalDraft({ ...ordinary, cart: [{ ...combo, quantity: '1.5' }] }), null);
+});

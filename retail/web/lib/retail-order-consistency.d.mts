@@ -1,4 +1,7 @@
+import type { RetailComboCartFacts, RetailSavedComboGroup, RetailComboSelection } from './retail-combo-cart.mjs';
+
 export type RetailSavedLine = {
+  id?: string;
   variantId: string;
   quantity: string;
   taxMode: 'EXCLUSIVE' | 'INCLUSIVE';
@@ -8,6 +11,7 @@ export type RetailSavedLine = {
 };
 export type RetailCartLine = {
   id: string;
+  combo?: RetailComboCartFacts;
   quantity: string;
   taxMode: 'EXCLUSIVE' | 'INCLUSIVE';
   taxRate: string;
@@ -25,6 +29,7 @@ export declare function checkoutLinesMatch(
   cartLines: RetailCartLine[],
   manualPrices?: Record<string, string>,
 ): boolean;
+export declare function retailSavedCartMatches(order: RetailVersionedDraft | null | undefined, cart: RetailCartLine[], manualPrices?: Record<string, string>, fallbackLines?: RetailSavedLine[]): boolean;
 export declare function projectedRetailDraftTotal(
   subtotal: number,
   discountMode: 'NONE' | 'TOTAL_AMOUNT' | 'PERCENT',
@@ -47,7 +52,7 @@ export type RetailVersionedDraft = RetailSavedOrderContext & {
   collectionPolicy?: string;
   note?: string | null;
   documentDiscountReason?: string | null;
-  versions?: Array<{ versionNumber: string; revision: string; lines?: RetailSavedLine[] }>;
+  versions?: Array<{ versionNumber: string; revision: string; lines?: RetailSavedLine[]; comboGroups?: RetailSavedComboGroup[]; comboSnapshotInvalid?: boolean }>;
 };
 export declare function activeDraftRevision(order: RetailVersionedDraft | null | undefined): string | null;
 export declare function sameSavedDraft(
@@ -60,6 +65,8 @@ export declare function draftMatchesQueuedIntent(
     collectionPolicy?: string;
     note?: string | null;
     documentDiscountReason?: string | null;
+    currentVersionNumber?: string;
+    versions?: Array<{ versionNumber: string; revision: string; lines?: RetailSavedLine[]; comboGroups?: RetailSavedComboGroup[]; comboSnapshotInvalid?: boolean }>;
   }) | null | undefined,
   snapshot: Omit<RetailSavedOrderContext, 'status'> & {
     policy: string;
@@ -70,6 +77,7 @@ export declare function draftMatchesQueuedIntent(
   },
   payload: {
     lines: Array<{ variantId: string; manualUnitPriceMinor?: string; expectedSystemUnitPriceMinor?: string }>;
+    comboGroups?: RetailComboSelection[];
   },
   savedLines: RetailSavedLine[],
 ): boolean;

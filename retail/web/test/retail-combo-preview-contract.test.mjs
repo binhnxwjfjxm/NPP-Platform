@@ -6,8 +6,8 @@ const gateway = await readFile(new URL('../app/api/retail/[...segments]/route.ts
 
 test('combo Retail đi qua cổng đọc Công Ty riêng, không trộn vào danh mục SKU', () => {
   assert.match(gateway, /function requireComboPreview\(\)/);
-  assert.match(gateway, /process\.env\.NPP_COMBO_LOT_D_PREVIEW !== 'true'/);
-  assert.match(gateway, /process\.env\.NODE_ENV !== 'development' && process\.env\.NODE_ENV !== 'test'/);
+  assert.match(gateway, /process\.env\.NPP_COMBO_LOT_D_PREVIEW === 'true'/);
+  assert.match(gateway, /process\.env\.NODE_ENV === 'development' \|\| process\.env\.NODE_ENV === 'test'/);
   assert.match(gateway, /\/api\/retail\/combos\$\{query\(request, \['search', 'limit', 'offset'\]\)\}/);
   assert.match(gateway, /\/api\/retail\/combos\/\$\{path\[1\]\}\/preview/);
   assert.match(gateway, /\/api\/retail\/products\$\{query\(request, \['search', 'categoryId', 'limit', 'offset'\]\)\}/);

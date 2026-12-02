@@ -1,4 +1,5 @@
 import { sanitizeRetailLocalDraft, validRetailDraftIdentity, type RetailLocalDraft } from './retail-local-draft.ts';
+import { retailComboPayloadMatchesCart } from './retail-combo-cart.mjs';
 
 // The Company's idempotency scope is installation + actor + HTTP method +
 // canonical route. Never rotate the key or change the JSON body on replay.
@@ -57,10 +58,11 @@ export function validRetailDraftIntent(value: unknown): value is RetailDraftInte
         (snapshot.documentDiscountMode === 'NONE' ? '0' : snapshot.documentDiscountValue)
       || (snapshot.documentDiscountMode !== 'NONE' &&
         String(payload.documentDiscountReason ?? '').trim() !== snapshot.documentDiscountReason.trim())
-      || !Array.isArray(payload.lines) || payload.lines.length !== snapshot.cart.length) return false;
+      || !Array.isArray(payload.lines) || payload.lines.length !== snapshot.cart.filter(line => !line.combo).length
+      || !retailComboPayloadMatchesCart(payload, snapshot)) return false;
     if (row.kind === 'update' && String(payload.expectedRevision) !== row.expectedDraftRevision) return false;
     if (row.kind === 'create' && Object.hasOwn(payload, 'expectedRevision')) return false;
-    const byVariant = new Map(snapshot.cart.map((line) => [line.id, line]));
+    const byVariant = new Map(snapshot.cart.filter(line => !line.combo).map((line) => [line.id, line]));
     for (const line of payload.lines) {
       if (!line || typeof line !== 'object') return false;
       const item = line as {

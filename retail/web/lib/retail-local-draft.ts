@@ -1,3 +1,5 @@
+import { validRetailComboCartIdentity, type RetailComboCartFacts } from './retail-combo-cart.mjs';
+
 // Local recovery is a device-only safety net, never a source of confirmed sales,
 // stock, prices or payments. No tokens, raw session or payment data are stored.
 export type RetailLocalCartLine = {
@@ -13,6 +15,7 @@ export type RetailLocalCartLine = {
   quantity: string;
   taxMode: 'EXCLUSIVE' | 'INCLUSIVE';
   taxRate: string;
+  combo?: RetailComboCartFacts;
 };
 
 export type RetailLocalDraft = {
@@ -58,6 +61,7 @@ export function sanitizeRetailLocalDraft(source: RetailLocalDraft): RetailLocalD
       || !QUANTITY_PATTERN.test(String(row.quantity)) || Number(row.quantity) <= 0
       || !['EXCLUSIVE', 'INCLUSIVE'].includes(row.taxMode)
       || !QUANTITY_PATTERN.test(String(row.taxRate))) return null;
+    if (row.combo !== undefined ? !validRetailComboCartIdentity(row) : row.id.startsWith('combo:')) return null;
     seen.add(row.id);
     cart.push({
       id: row.id,
@@ -72,12 +76,19 @@ export function sanitizeRetailLocalDraft(source: RetailLocalDraft): RetailLocalD
       quantity: String(row.quantity),
       taxMode: row.taxMode,
       taxRate: String(row.taxRate),
+      ...(row.combo ? { combo: { kind: 'COMBO', comboId: row.combo.comboId,
+        ...(row.combo.sourceGroupId ? { sourceGroupId: row.combo.sourceGroupId } : {}),
+        ...(row.combo.quote ? { quote: {
+          contextKey: row.combo.quote.contextKey, bundleCount: row.combo.quote.bundleCount,
+          fingerprint: row.combo.quote.fingerprint, unitPriceMinor: row.combo.quote.unitPriceMinor,
+          totalMinor: row.combo.quote.totalMinor, availableBundles: row.combo.quote.availableBundles,
+        } } : {}) } } : {}),
     });
   }
   const manualPrices: Record<string, string> = {};
   for (const line of cart) {
     const price = source.manualPrices?.[line.id];
-    if (price !== undefined && PRICE_PATTERN.test(String(price))) manualPrices[line.id] = String(price);
+    if (!line.combo && price !== undefined && PRICE_PATTERN.test(String(price))) manualPrices[line.id] = String(price);
   }
   return {
     version: 1,

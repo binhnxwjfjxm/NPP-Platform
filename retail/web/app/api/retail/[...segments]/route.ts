@@ -37,9 +37,13 @@ type OrderWithVersions = {
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PRODUCT_LABEL_BATCH_SIZE = 100;
 
+function comboPreviewEnabled() {
+  return (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test')
+    && process.env.NPP_COMBO_LOT_D_PREVIEW === 'true';
+}
+
 function requireComboPreview() {
-  if ((process.env.NODE_ENV !== 'development' && process.env.NODE_ENV !== 'test')
-      || process.env.NPP_COMBO_LOT_D_PREVIEW !== 'true') {
+  if (!comboPreviewEnabled()) {
     throw new CompanyGatewayError('COMBO_PREVIEW_DISABLED', 'Chức năng combo Bán Lẻ chưa được mở.', 404, false);
   }
 }
@@ -102,6 +106,7 @@ async function bootstrap(id: string): Promise<GatewayResponse> {
   return {
     data: {
       settings: settings.data,
+      ...(comboPreviewEnabled() ? { comboPreviewEnabled: true } : {}),
       warehouses: warehouses.data,
       canBrowseCompanyCustomers: customerAccess,
       recentCustomers: customerAccess ? recentCustomersFromOrders(orders.data) : [],
