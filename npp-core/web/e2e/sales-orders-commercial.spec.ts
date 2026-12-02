@@ -529,10 +529,20 @@ test('lưu, mở lại, sửa và in ba combo thực cùng SKU bán lẻ', async
   const groups=editor.getByTestId('sales-order-combo-group');
   for(let i=0;i<combos.length;i++){
     await editor.getByLabel('Tìm combo',{exact:true}).fill(combos[i].sku);
-    await editor.getByRole('button',{name:'Tìm combo',exact:true}).click();
+    const [searched]=await Promise.all([
+      page.waitForResponse(r=>{const url=new URL(r.url());return url.pathname==='/api/products/combos'&&url.searchParams.get('search')===combos[i].sku&&r.request().method()==='GET';}),
+      editor.getByRole('button',{name:'Tìm combo',exact:true}).click(),
+    ]);
+    expect(searched.ok(),await searched.text()).toBeTruthy();
+    const choice=editor.getByRole('combobox',{name:'Chọn combo',exact:true});
+    await expect(choice).toHaveValue(combos[i].id);
     await expect(editor.getByLabel('Chọn combo',{exact:true})).toHaveValue(combos[i].id);
     await editor.getByLabel('Số bộ',{exact:true}).fill(i===1?'2':'1');
-    await editor.getByRole('button',{name:'Xem giá và thêm combo',exact:true}).click();
+    const [quoted]=await Promise.all([
+      page.waitForResponse(r=>new URL(r.url()).pathname==='/api/products/combos/'+combos[i].id+'/preview'&&r.request().method()==='POST'),
+      editor.getByRole('button',{name:'Xem giá và thêm combo',exact:true}).click(),
+    ]);
+    expect(quoted.ok(),await quoted.text()).toBeTruthy();
     await expect(groups).toHaveCount(i+1);
     await expect(groups.nth(i)).toContainText(combos[i].sku);
   }

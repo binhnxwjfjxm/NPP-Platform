@@ -316,7 +316,9 @@ test.describe('Sales Order price mismatch recovery', () => {
       'Giá có thay đổi. Hãy kiểm tra dòng vừa sửa trước khi lưu; giá các dòng khác được giữ nguyên.',
       { exact: true },
     );
+    await expect(pricingMismatchAlert).toHaveCount(1);
     await expect(pricingMismatchAlert).toBeVisible();
+    await expect(dialog.getByTestId('sales-order-form-error')).toHaveText('Giá có thay đổi. Hãy kiểm tra dòng vừa sửa trước khi lưu; giá các dòng khác được giữ nguyên.');
     await expect.poll(() => recovery.snapshot().confirmCount).toBe(1);
     expect(recovery.snapshot().createCount).toBe(1);
     expect(recovery.snapshot().updateCount).toBe(0);

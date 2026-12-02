@@ -637,7 +637,6 @@ export default function SalesOrderCommercialForm(props: Props) {
   const [documentDiscountMode, setDocumentDiscountMode] = useState<SalesOrderDocumentDiscountMode>(version?.documentDiscountMode ?? 'NONE');
   const [documentDiscountValue, setDocumentDiscountValue] = useState(version?.documentDiscountValue ?? '0');
   const [documentDiscountReason, setDocumentDiscountReason] = useState(version?.documentDiscountReason ?? '');
-  const [pricingMismatch, setPricingMismatch] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -726,7 +725,6 @@ export default function SalesOrderCommercialForm(props: Props) {
 
   const markDirty = useCallback(() => {
     setDirty(true);
-    setPricingMismatch(null);
     setSaveKey(mutationKey(`sales-${props.mode}-save`));
     setConfirmKey(mutationKey(`sales-${props.mode}-confirm`));
     setEntrySettingsKey(mutationKey('sales-entry-settings-update'));
@@ -1618,7 +1616,6 @@ export default function SalesOrderCommercialForm(props: Props) {
       props.onSaved(savedOrder);
     } catch (error) {
       if (error instanceof SalesOrderUiError && error.code === 'SALES_PRICE_CHANGED') {
-        setPricingMismatch('Giá có thay đổi. Hãy kiểm tra dòng vừa sửa trước khi lưu; giá các dòng khác được giữ nguyên.');
         const details = error.details && typeof error.details === 'object'
           ? error.details as { line?: unknown; lines?: Array<{ line?: unknown }> } : {};
         const changedNumbers = new Set([
@@ -1647,6 +1644,8 @@ export default function SalesOrderCommercialForm(props: Props) {
           setPricingAt(effectiveAt);
           await repriceLines(changedLines, effectiveAt);
         }
+        // The form wrapper already renders onError in its sticky footer.
+        // Use that single alert, including during recovery of a committed draft.
         onError('Giá có thay đổi. Hãy kiểm tra dòng vừa sửa trước khi lưu; giá các dòng khác được giữ nguyên.');
       } else {
         if (error instanceof SalesOrderUiError && !error.retryable) {
@@ -1688,7 +1687,6 @@ export default function SalesOrderCommercialForm(props: Props) {
         </header>
 
         <div className={styles.orderEditorBody} data-testid="sales-order-scroll-body">
-          {pricingMismatch && <div className={styles.pricingMismatch} role="alert">{pricingMismatch}</div>}
           <section className={styles.compactHeader} aria-label="Thông tin đơn hàng">
             <div className={styles.customerModeRow}>
               <button type="button" className={customerMode === 'EXISTING' ? styles.segmentActive : styles.segment} onClick={() => { setCustomerMode('EXISTING'); markDirty(); }}>Khách đã có</button>

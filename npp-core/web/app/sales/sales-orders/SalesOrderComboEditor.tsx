@@ -71,7 +71,7 @@ export default function SalesOrderComboEditor({ groups, context, disabled, onCha
       <fieldset disabled={disabled || pending} className={comboStyles.fields}>
         <label> Tìm combo<input value={search} onChange={event => setSearch(event.target.value)} placeholder="Mã, tên hoặc mã vạch combo" /></label>
         <button type="button" className={styles.linkButton} onClick={() => void run(searchCombos)}>Tìm combo</button>
-        <label>Chọn combo<select value={selected} onChange={event => setSelected(event.target.value)}>
+        <label>Chọn combo<select aria-label="Chọn combo" value={selected} onChange={event => setSelected(event.target.value)}>
           <option value="">Chọn combo</option>
           {results.map(combo => <option key={combo.id} value={combo.id}>{combo.sku} — {combo.name}</option>)}
         </select></label>
