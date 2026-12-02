@@ -65,6 +65,7 @@ export async function listLedgerLines(client, { installationId, warehouseIds }) 
             line.base_quantity_delta,
             line.source_line_reference,
             line.metadata AS line_metadata,
+            trip_origin.original_movement_line_id AS trip_original_movement_line_id,
             receipt_line.id AS goods_receipt_line_id,
             receipt_line.purchase_order_line_id,
             order_line.ordered_quantity AS purchase_order_quantity,
@@ -82,6 +83,30 @@ export async function listLedgerLines(client, { installationId, warehouseIds }) 
        JOIN shared.product_variants variant
          ON variant.installation_id = line.installation_id
         AND variant.id = line.base_variant_id
+       LEFT JOIN LATERAL (
+         SELECT CASE WHEN count(*) = 1 THEN min(original.id::text) END AS original_movement_line_id
+           FROM logistics.trip_return_receipt_lines returned
+           JOIN logistics.trip_return_receipts receipt
+             ON receipt.installation_id = returned.installation_id
+            AND receipt.id = returned.receipt_id
+            AND receipt.status = 'POSTED'
+            AND receipt.inventory_movement_id = movement.id
+           JOIN sales.delivery_order_inventory_issue_lines issue_line
+             ON issue_line.installation_id = returned.installation_id
+            AND issue_line.id = returned.inventory_issue_line_id
+           JOIN inventory.inventory_movement_lines original
+             ON original.installation_id = issue_line.installation_id
+            AND original.id = issue_line.inventory_movement_line_id
+            AND original.direction = 'OUT'
+            AND original.warehouse_id = line.warehouse_id
+            AND original.base_variant_id = line.base_variant_id
+            AND original.location_id IS NOT DISTINCT FROM line.location_id
+            AND original.lot_id IS NOT DISTINCT FROM line.lot_id
+          WHERE returned.installation_id = line.installation_id
+            AND returned.inventory_movement_line_id = line.id
+            AND returned.returned_base_quantity = line.base_quantity_delta
+            AND line.direction = 'IN'
+       ) trip_origin ON movement.movement_type = 'LOGISTICS_TRIP_RETURN'
        LEFT JOIN purchasing.goods_receipt_lines receipt_line
          ON receipt_line.installation_id = line.installation_id
         AND receipt_line.id = CASE

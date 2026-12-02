@@ -1,5 +1,5 @@
 import { IDEMPOTENCY_KEY_PATTERN } from '@npp/contracts';
-import { prepareComboDraftGroups, projectComboGroups, hasComboLine } from './sales-order-combo-draft.js';
+import { prepareComboDraftGroups, projectComboGroups, hasComboLine, comboLifecyclePreviewEnabled } from './sales-order-combo-draft.js';
 import { validateComboMoneyPrecision } from './product-combo-math.js';
 import * as legacy from './sales-order-legacy.js';
 import * as appliedPriceService from './sales-order-applied-price.js';
@@ -7,6 +7,7 @@ import * as fulfillmentService from './sales-fulfillment.js';
 import { lockOrderStockScopes } from './sales-fulfillment-replenishment.js';
 import * as manualEditReleaseService from './sales-fulfillment-allocation-release.js';
 import * as salesOrderRepository from '../db/repositories/sales-order.js';
+import { lockComboFulfillmentCatalog } from '../db/repositories/sales-fulfillment.js';
 import * as commercialRepository from '../db/repositories/sales-order-commercial.js';
 import * as sourceEmployeeRepository from '../db/repositories/sales-order-provenance.js';
 import * as deliveryExecutionRepository from '../db/repositories/sales-order-delivery-execution.js';
@@ -1149,11 +1150,15 @@ async function verifyDraftPricing(client, {
   );
   if (!priceSelectionMode) return failure('INVALID_PRICE_SELECTION_MODE', 'Cách áp dụng giá không hợp lệ.');
 
-  if (snapshot.lines.some(hasComboLine)) {
+  const comboVerified = snapshot.lines.some(hasComboLine);
+  if (comboVerified && !comboLifecyclePreviewEnabled(requestContext)) {
     return failure('COMBO_CONFIRM_LOCKED','Đơn có combo chưa được chốt cho đến khi hoàn thành nghiệp vụ kho, giao hàng và công nợ.');
   }
   const changed = [];
   for (const line of snapshot.lines) {
+    // The locked legacy path validates the allocated price and all group
+    // facts. Ordinary SKU repricing would overwrite the combo allocation.
+    if (hasComboLine(line)) continue;
     // A matching marker is written only from a validated, server-read saved line.
     // New and deliberately repriced rows still go through the live quote checks.
     if (hasSavedPriceSnapshot(snapshot.version, line)) continue;
@@ -1215,7 +1220,7 @@ async function verifyDraftPricing(client, {
         false,
         { lines: changed },
       )
-    : { ok: true };
+    : { ok: true, comboVerified };
 }
 
 export async function confirmSalesOrder(client, {
@@ -1250,6 +1255,19 @@ export async function confirmSalesOrder(client, {
   });
   if (!verified.ok) return verified;
 
+  // Keep the observed version and its catalog identity stable through demand
+  // persistence. Catalog locks precede warehouse/SKU locks for combo orders.
+  if (verified.comboVerified) {
+    if (expectedRevision != null && String(expectedRevision).trim() !== String(existing.salesOrder.revision)) {
+      return failure('REVISION_CONFLICT', 'Đơn đã thay đổi. Hãy tải lại trước khi chốt.', true);
+    }
+    await lockComboFulfillmentCatalog(client, {
+      installationId: requestContext.installationId,
+      salesOrderId: id,
+      versionNumber: resolvedVersion,
+    });
+  }
+
   // Lock all affected warehouse/SKU scopes before legacy confirmation takes
   // FOR UPDATE on the Sales Order row or releases exact allocations.
   await lockOrderStockScopes(client, {
@@ -1275,7 +1293,8 @@ export async function confirmSalesOrder(client, {
     id,
     versionNumber: resolvedVersion,
     idempotencyKey,
-    expectedRevision,
+    expectedRevision: verified.comboVerified ? expectedRevision ?? existing.salesOrder.revision : expectedRevision,
+    verifiedCombo: verified.comboVerified === true,
   });
   if (!result.ok) return result;
   const fulfillment = await fulfillmentService.replaceSalesOrderFulfillmentDemand(client, {
@@ -1284,7 +1303,9 @@ export async function confirmSalesOrder(client, {
     versionNumber: resolvedVersion,
   });
   if (!fulfillment.ok) return fulfillment;
-  return enrichResult(client, requestContext, result);
+  // Fulfillment updates the order header after legacy confirmation. Refresh
+  // it even when the caller cannot read the fulfillment detail projection.
+  return enrichResult(client, requestContext, await legacy.getSalesOrder(client, { requestContext, id }));
 }
 
 export async function cancelSalesOrder(client, input) {

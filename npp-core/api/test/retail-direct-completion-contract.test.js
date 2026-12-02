@@ -52,6 +52,15 @@ test('báo cáo lãi gộp nối cả movement line của direct sale, không b�
   assert.match(finance, /inventory\.inventory_movements movement/);
   assert.match(finance, /direct_line\.metadata ->> 'salesOrderLineId'/);
   assert.match(finance, /DIRECT_PICKUP_SALES_ORDER/);
-  assert.match(finance, /abs\(movement_line\.base_quantity_delta\)/);
+  // A physical issue portion may be partly returned before completion.
+  // Allocate booked revenue by retained quantity, never by gross issue
+  // quantity, and keep actual issue/return movement cost lineage.
+  assert.match(finance, /abs\(direct_line\.base_quantity_delta\) - COALESCE\(returned\.quantity, 0\) AS retained_quantity/);
+  assert.match(finance, /movement_line\.retained_total = line\.accepted_base_quantity/);
+  assert.match(finance, /movement_line\.retained_through - movement_line\.retained_quantity/);
+  assert.match(finance, /-cost\.value_delta - movement_line\.returned_value/);
+  assert.match(finance, /receipt_line\.metadata ->> 'originalInventoryMovementLineId' = direct_line\.id::text/);
+  const exported = source('../src/services/reporting-gross-margin-export.js');
+  assert.match(exported, /\$\{DIRECT_SALES_EVENTS_SQL\}/);
   assert.match(finance, /LEFT JOIN LATERAL/);
 });

@@ -5,7 +5,7 @@ import { finished } from 'node:stream/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { buildMultiSheetXlsx } from '../backup/artifacts.js';
-import { grossMarginReport } from '../routes/reporting-finance.js';
+import { grossMarginReport, DIRECT_SALES_EVENTS_SQL, DELIVERY_SALES_EVENTS_SQL } from '../routes/reporting-finance.js';
 
 const FORMATS = new Set(['xlsx', 'csv']);
 const MAX_EXPORT_ROWS = 100_000;
@@ -78,7 +78,8 @@ const EXCEPTION_LABELS = Object.freeze({
 
 const EVENTS_CTE = `WITH latest_cost AS (
     SELECT DISTINCT ON (fact.inventory_movement_line_id)
-           fact.inventory_movement_line_id, fact.status, fact.value_delta,
+           fact.inventory_movement_line_id, fact.id AS cost_fact_id,
+           fact.status, fact.value_delta, fact.source_cost_type, fact.metadata,
            fact.currency_code, fact.rebuild_run_id, run.completed_at AS costing_completed_at
       FROM inventory.inventory_cost_facts fact
       JOIN inventory.inventory_cost_rebuild_runs run
@@ -88,90 +89,7 @@ const EVENTS_CTE = `WITH latest_cost AS (
        AND fact.warehouse_id = ANY($2::uuid[])
        AND ($5::uuid IS NULL OR fact.warehouse_id = $5::uuid)
      ORDER BY fact.inventory_movement_line_id, run.completed_at DESC, fact.rebuild_run_id DESC
-  ), delivery_sales_events AS (
-    SELECT 'SALE'::text AS event_kind,
-           document.id AS accounting_document_id,
-           document.source_document_number AS document_number,
-           document.source_document_date AS document_date,
-           document.customer_id, document.customer_code_snapshot AS customer_code,
-           document.customer_name_snapshot AS customer_name,
-           document.warehouse_id, document.warehouse_code_snapshot AS warehouse_code,
-           issue_line.base_variant_id AS variant_id, line.sku_snapshot AS sku,
-           document.currency_code,
-           (line.gross_amount - line.discount_amount)::numeric AS net_revenue,
-           CASE WHEN cost.status = 'COSTED' THEN -cost.value_delta ELSE NULL END::numeric AS cogs,
-           cost.status AS cost_status, cost.rebuild_run_id, cost.costing_completed_at,
-           line.id AS source_line_id,
-           issue_line.inventory_movement_line_id AS costing_movement_line_id
-      FROM accounting.receivable_documents document
-      JOIN accounting.receivable_document_lines line
-        ON line.installation_id = document.installation_id
-       AND line.receivable_document_id = document.id
-      LEFT JOIN sales.delivery_order_inventory_issue_lines issue_line
-        ON issue_line.installation_id = line.installation_id
-       AND issue_line.id = line.inventory_issue_line_id
-      LEFT JOIN latest_cost cost
-        ON cost.inventory_movement_line_id = issue_line.inventory_movement_line_id
-     WHERE document.installation_id = $1
-       AND document.warehouse_id = ANY($2::uuid[])
-       AND ($5::uuid IS NULL OR document.warehouse_id = $5::uuid)
-       AND document.direction = 'DEBIT'
-       AND document.source_document_type NOT IN ('MANUAL_SALES_ORDER', 'DIRECT_PICKUP_SALES_ORDER')
-       AND document.document_type IN ('SALE_DELIVERY','SALE_PICKUP')
-       AND document.status <> 'reversed'
-       AND document.source_document_date BETWEEN $3::date AND $4::date
-  ), direct_sales_events AS (
-    SELECT 'SALE'::text AS event_kind,
-           document.id AS accounting_document_id,
-           document.source_document_number AS document_number,
-           document.source_document_date AS document_date,
-           document.customer_id, document.customer_code_snapshot AS customer_code,
-           document.customer_name_snapshot AS customer_name,
-           document.warehouse_id, document.warehouse_code_snapshot AS warehouse_code,
-           movement_line.base_variant_id AS variant_id, line.sku_snapshot AS sku,
-           document.currency_code,
-           CASE WHEN movement_line.id IS NULL THEN (line.gross_amount - line.discount_amount)::numeric
-                ELSE round((line.gross_amount - line.discount_amount)
-                           * abs(movement_line.base_quantity_delta) / line.accepted_base_quantity, 6)::numeric END AS net_revenue,
-           CASE WHEN cost.status = 'COSTED' THEN -cost.value_delta ELSE NULL END::numeric AS cogs,
-           cost.status AS cost_status, cost.rebuild_run_id, cost.costing_completed_at,
-           line.id AS source_line_id,
-           movement_line.id AS costing_movement_line_id
-      FROM accounting.receivable_documents document
-      JOIN accounting.receivable_document_lines line
-        ON line.installation_id = document.installation_id
-       AND line.receivable_document_id = document.id
-      LEFT JOIN LATERAL (
-        SELECT direct_line.*
-          FROM inventory.inventory_movements movement
-          JOIN inventory.inventory_movement_lines direct_line
-            ON direct_line.installation_id = movement.installation_id
-           AND direct_line.movement_id = movement.id
-         WHERE movement.installation_id = document.installation_id
-           AND movement.source_document_type = 'SALES_ORDER'
-           AND movement.source_document_id = document.sales_order_id::text
-           AND movement.movement_type = 'SALES_DELIVERY_ISSUE'
-           AND direct_line.direction = 'OUT'
-           AND direct_line.metadata ->> 'salesOrderLineId' = line.sales_order_line_id::text
-           AND (
-             (document.source_document_type = 'MANUAL_SALES_ORDER'
-              AND direct_line.metadata ->> 'manualStockIssue' = 'true')
-             OR
-             (document.source_document_type = 'DIRECT_PICKUP_SALES_ORDER'
-              AND direct_line.metadata ->> 'pickupStockIssue' = 'true')
-           )
-      ) movement_line ON true
-      LEFT JOIN latest_cost cost
-        ON cost.inventory_movement_line_id = movement_line.id
-     WHERE document.installation_id = $1
-       AND document.warehouse_id = ANY($2::uuid[])
-       AND ($5::uuid IS NULL OR document.warehouse_id = $5::uuid)
-       AND document.direction = 'DEBIT'
-       AND document.source_document_type IN ('MANUAL_SALES_ORDER', 'DIRECT_PICKUP_SALES_ORDER')
-       AND document.document_type IN ('SALE_DELIVERY','SALE_PICKUP')
-       AND document.status <> 'reversed'
-       AND document.source_document_date BETWEEN $3::date AND $4::date
-  ), return_events AS (
+  ), ${DELIVERY_SALES_EVENTS_SQL}, ${DIRECT_SALES_EVENTS_SQL}, return_events AS (
     SELECT 'RETURN'::text AS event_kind,
            adjustment_document.id AS accounting_document_id,
            adjustment_document.source_document_number AS document_number,

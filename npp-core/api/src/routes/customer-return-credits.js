@@ -164,7 +164,7 @@ async function executeMutation(req, res, options, {
             });
             await insertAuditRecord(client, audit);
             await insertOutboxEvent(client, outbox);
-            return { entity };
+            return { entity, eventId: outbox.eventId };
           },
         });
         if (transaction.failed) {

@@ -209,21 +209,14 @@ export async function agingReport(adapter, requestContext, filters, warehouseIds
   });
 }
 
-export async function grossMarginReport(adapter, requestContext, filters, warehouseIds) {
-  const params = [requestContext.installationId, warehouseIds, filters.from, filters.to, filters.warehouseId];
-  const eventsCte = `WITH latest_cost AS (
-    SELECT DISTINCT ON (fact.inventory_movement_line_id)
-           fact.inventory_movement_line_id, fact.status, fact.value_delta,
-           fact.currency_code, fact.rebuild_run_id, run.completed_at AS costing_completed_at
-      FROM inventory.inventory_cost_facts fact
-      JOIN inventory.inventory_cost_rebuild_runs run
-        ON run.installation_id = fact.installation_id
-       AND run.id = fact.rebuild_run_id
-     WHERE fact.installation_id = $1
-       AND fact.warehouse_id = ANY($2::uuid[])
-       AND ($5::uuid IS NULL OR fact.warehouse_id = $5::uuid)
-     ORDER BY fact.inventory_movement_line_id, run.completed_at DESC, fact.rebuild_run_id DESC
-  ), delivery_sales_events AS (
+// Direct sales can have multiple physical issue portions and undelivered
+// returns before the receivable is posted. Attribute the booked net revenue
+// to retained quantities (cumulative rounding absorbs the residual) and
+// deduct exact return cost facts. Share this SQL with the full export.
+// An accepted trip sale is comparable only after the unsold quantity has
+// been reconciled to posted return movements with their original issue
+// cost. Full pickup/delivery remains unchanged. Reuse in report and export.
+export const DELIVERY_SALES_EVENTS_SQL = `delivery_sales_events AS (
     SELECT 'SALE'::text AS event_kind,
            document.id AS accounting_document_id,
            document.source_document_number AS document_number,
@@ -234,8 +227,20 @@ export async function grossMarginReport(adapter, requestContext, filters, wareho
            issue_line.base_variant_id AS variant_id, line.sku_snapshot AS sku,
            document.currency_code,
            (line.gross_amount - line.discount_amount)::numeric AS net_revenue,
-           CASE WHEN cost.status = 'COSTED' THEN -cost.value_delta ELSE NULL END::numeric AS cogs,
-           cost.status AS cost_status, cost.rebuild_run_id, cost.costing_completed_at,
+           CASE WHEN cost.status = 'COSTED'
+                     AND line.accepted_base_quantity = issue_line.issued_base_quantity - COALESCE(returned.quantity, 0)
+                     AND COALESCE(returned.invalid_count, 0) = 0
+                     AND COALESCE(returned.missing_cost_count, 0) = 0
+                     AND COALESCE(returned.bad_cost_count, 0) = 0
+                THEN -cost.value_delta - COALESCE(returned.value_delta, 0)
+                ELSE NULL END::numeric AS cogs,
+           CASE WHEN line.accepted_base_quantity <> issue_line.issued_base_quantity - COALESCE(returned.quantity, 0)
+                     OR COALESCE(returned.invalid_count, 0) > 0
+                     OR COALESCE(returned.bad_cost_count, 0) > 0 THEN 'ANOMALY'
+                WHEN COALESCE(returned.missing_cost_count, 0) > 0 THEN NULL
+                ELSE cost.status END AS cost_status,
+           cost.rebuild_run_id,
+           greatest(cost.costing_completed_at, returned.costing_completed_at) AS costing_completed_at,
            line.id AS source_line_id,
            issue_line.inventory_movement_line_id AS costing_movement_line_id
       FROM accounting.receivable_documents document
@@ -247,6 +252,38 @@ export async function grossMarginReport(adapter, requestContext, filters, wareho
        AND issue_line.id = line.inventory_issue_line_id
       LEFT JOIN latest_cost cost
         ON cost.inventory_movement_line_id = issue_line.inventory_movement_line_id
+      LEFT JOIN LATERAL (
+        SELECT sum(return_line.returned_base_quantity) AS quantity,
+               sum(return_cost.value_delta) AS value_delta,
+               count(*) FILTER (WHERE receipt_line.id IS NULL) AS invalid_count,
+               count(*) FILTER (WHERE return_cost.inventory_movement_line_id IS NULL) AS missing_cost_count,
+               count(*) FILTER (
+                 WHERE return_cost.inventory_movement_line_id IS NOT NULL
+                   AND (return_cost.status <> 'COSTED'
+                     OR return_cost.source_cost_type <> 'ORIGINAL_ISSUE_COST'
+                     OR (return_cost.metadata ->> 'originalCostFactId') IS DISTINCT FROM cost.cost_fact_id::text)
+               ) AS bad_cost_count,
+               max(return_cost.costing_completed_at) AS costing_completed_at
+          FROM logistics.trip_return_receipt_lines return_line
+          JOIN logistics.trip_return_receipts receipt
+            ON receipt.installation_id = return_line.installation_id
+           AND receipt.id = return_line.receipt_id
+           AND receipt.status = 'POSTED'
+          LEFT JOIN inventory.inventory_movement_lines receipt_line
+            ON receipt_line.installation_id = return_line.installation_id
+           AND receipt_line.id = return_line.inventory_movement_line_id
+           AND receipt_line.movement_id = receipt.inventory_movement_id
+           AND receipt_line.direction = 'IN'
+           AND receipt_line.base_quantity_delta = return_line.returned_base_quantity
+           AND receipt_line.warehouse_id = issue_line.warehouse_id
+           AND receipt_line.base_variant_id = issue_line.base_variant_id
+           AND receipt_line.location_id IS NOT DISTINCT FROM issue_line.location_id
+           AND receipt_line.lot_id IS NOT DISTINCT FROM issue_line.lot_id
+          LEFT JOIN latest_cost return_cost
+            ON return_cost.inventory_movement_line_id = receipt_line.id
+         WHERE return_line.installation_id = issue_line.installation_id
+           AND return_line.inventory_issue_line_id = issue_line.id
+      ) returned ON true
      WHERE document.installation_id = $1
        AND document.warehouse_id = ANY($2::uuid[])
        AND ($5::uuid IS NULL OR document.warehouse_id = $5::uuid)
@@ -255,7 +292,9 @@ export async function grossMarginReport(adapter, requestContext, filters, wareho
        AND document.document_type IN ('SALE_DELIVERY','SALE_PICKUP')
        AND document.status <> 'reversed'
        AND document.source_document_date BETWEEN $3::date AND $4::date
-  ), direct_sales_events AS (
+  )`;
+
+export const DIRECT_SALES_EVENTS_SQL = `direct_sales_events AS (
     SELECT 'SALE'::text AS event_kind,
            document.id AS accounting_document_id,
            document.source_document_number AS document_number,
@@ -266,10 +305,27 @@ export async function grossMarginReport(adapter, requestContext, filters, wareho
            movement_line.base_variant_id AS variant_id, line.sku_snapshot AS sku,
            document.currency_code,
            CASE WHEN movement_line.id IS NULL THEN (line.gross_amount - line.discount_amount)::numeric
-                ELSE round((line.gross_amount - line.discount_amount)
-                           * abs(movement_line.base_quantity_delta) / line.accepted_base_quantity, 6)::numeric END AS net_revenue,
-           CASE WHEN cost.status = 'COSTED' THEN -cost.value_delta ELSE NULL END::numeric AS cogs,
-           cost.status AS cost_status, cost.rebuild_run_id, cost.costing_completed_at,
+                WHEN movement_line.retained_total = line.accepted_base_quantity
+                  THEN round((line.gross_amount - line.discount_amount)
+                            * movement_line.retained_through / line.accepted_base_quantity, 6)
+                     - round((line.gross_amount - line.discount_amount)
+                            * (movement_line.retained_through - movement_line.retained_quantity)
+                            / line.accepted_base_quantity, 6)
+                WHEN movement_line.ordinal = 1 THEN (line.gross_amount - line.discount_amount)::numeric
+                ELSE 0::numeric END AS net_revenue,
+           CASE WHEN cost.status = 'COSTED'
+                     AND movement_line.retained_total = line.accepted_base_quantity
+                     AND movement_line.invalid_return_count = 0
+                     AND movement_line.missing_return_cost_count = 0
+                     AND movement_line.bad_return_cost_count = 0
+                THEN -cost.value_delta - movement_line.returned_value ELSE NULL END::numeric AS cogs,
+           CASE WHEN movement_line.retained_total <> line.accepted_base_quantity
+                      OR movement_line.invalid_return_count > 0
+                      OR movement_line.bad_return_cost_count > 0 THEN 'ANOMALY'
+                WHEN movement_line.missing_return_cost_count > 0 THEN NULL
+                ELSE cost.status END AS cost_status,
+           cost.rebuild_run_id,
+           greatest(cost.costing_completed_at, movement_line.return_costing_completed_at) AS costing_completed_at,
            line.id AS source_line_id,
            movement_line.id AS costing_movement_line_id
       FROM accounting.receivable_documents document
@@ -277,24 +333,73 @@ export async function grossMarginReport(adapter, requestContext, filters, wareho
         ON line.installation_id = document.installation_id
        AND line.receivable_document_id = document.id
       LEFT JOIN LATERAL (
-        SELECT direct_line.*
-          FROM inventory.inventory_movements movement
-          JOIN inventory.inventory_movement_lines direct_line
-            ON direct_line.installation_id = movement.installation_id
-           AND direct_line.movement_id = movement.id
-         WHERE movement.installation_id = document.installation_id
-           AND movement.source_document_type = 'SALES_ORDER'
-           AND movement.source_document_id = document.sales_order_id::text
-           AND movement.movement_type = 'SALES_DELIVERY_ISSUE'
-           AND direct_line.direction = 'OUT'
-           AND direct_line.metadata ->> 'salesOrderLineId' = line.sales_order_line_id::text
-           AND (
-             (document.source_document_type = 'MANUAL_SALES_ORDER'
-              AND direct_line.metadata ->> 'manualStockIssue' = 'true')
-             OR
-             (document.source_document_type = 'DIRECT_PICKUP_SALES_ORDER'
-              AND direct_line.metadata ->> 'pickupStockIssue' = 'true')
-           )
+        SELECT portions.*,
+               sum(retained_quantity) OVER () AS retained_total,
+               sum(retained_quantity) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS retained_through,
+               row_number() OVER (ORDER BY id) AS ordinal
+          FROM (
+            SELECT direct_line.id, direct_line.base_variant_id,
+                   abs(direct_line.base_quantity_delta) - COALESCE(returned.quantity, 0) AS retained_quantity,
+                   COALESCE(returned.value_delta, 0) AS returned_value,
+                   COALESCE(returned.invalid_count, 0) AS invalid_return_count,
+                   COALESCE(returned.missing_cost_count, 0) AS missing_return_cost_count,
+                   COALESCE(returned.bad_cost_count, 0) AS bad_return_cost_count,
+                   returned.costing_completed_at AS return_costing_completed_at
+              FROM inventory.inventory_movements movement
+              JOIN inventory.inventory_movement_lines direct_line
+                ON direct_line.installation_id = movement.installation_id
+               AND direct_line.movement_id = movement.id
+              LEFT JOIN LATERAL (
+                SELECT sum(return_line.returned_base_quantity) AS quantity,
+                       sum(return_cost.value_delta) AS value_delta,
+                       count(*) FILTER (
+                         WHERE receipt_line.id IS NULL
+                            OR receipt_line.base_quantity_delta IS DISTINCT FROM return_line.returned_base_quantity
+                       ) AS invalid_count,
+                       count(*) FILTER (WHERE return_cost.inventory_movement_line_id IS NULL) AS missing_cost_count,
+                       count(*) FILTER (
+                         WHERE return_cost.inventory_movement_line_id IS NOT NULL
+                           AND (return_cost.status <> 'COSTED' OR return_cost.value_delta IS NULL)
+                       ) AS bad_cost_count,
+                       max(return_cost.costing_completed_at) AS costing_completed_at
+                  FROM sales.manual_delivery_return_lines return_line
+                  JOIN sales.manual_delivery_return_receipts receipt
+                    ON receipt.installation_id = return_line.installation_id
+                   AND receipt.id = return_line.receipt_id
+                  LEFT JOIN inventory.inventory_movement_lines receipt_line
+                    ON receipt_line.installation_id = receipt.installation_id
+                   AND receipt_line.movement_id = receipt.inventory_movement_id
+                   AND receipt_line.direction = 'IN'
+                   AND receipt_line.metadata ->> 'originalInventoryMovementLineId' = direct_line.id::text
+                   AND receipt_line.base_variant_id = direct_line.base_variant_id
+                   AND receipt_line.location_id IS NOT DISTINCT FROM direct_line.location_id
+                   AND receipt_line.lot_id IS NOT DISTINCT FROM direct_line.lot_id
+                  LEFT JOIN latest_cost return_cost
+                    ON return_cost.inventory_movement_line_id = receipt_line.id
+                 WHERE return_line.installation_id = direct_line.installation_id
+                   AND return_line.issue_movement_line_id = direct_line.id
+                   AND return_line.sales_order_line_id = line.sales_order_line_id
+                   AND receipt.sales_order_id = document.sales_order_id
+              ) returned ON document.source_document_type = 'MANUAL_SALES_ORDER'
+             WHERE movement.installation_id = document.installation_id
+               AND movement.source_document_type = 'SALES_ORDER'
+               AND movement.source_document_id = document.sales_order_id::text
+               AND movement.movement_type = 'SALES_DELIVERY_ISSUE'
+               AND direct_line.direction = 'OUT'
+               AND direct_line.metadata ->> 'salesOrderLineId' = line.sales_order_line_id::text
+               AND NOT EXISTS (
+                 SELECT 1 FROM inventory.inventory_movements reversal
+                  WHERE reversal.installation_id = movement.installation_id
+                    AND reversal.reversal_of_movement_id = movement.id
+               )
+               AND (
+                 (document.source_document_type = 'MANUAL_SALES_ORDER'
+                  AND direct_line.metadata ->> 'manualStockIssue' = 'true')
+                 OR
+                 (document.source_document_type = 'DIRECT_PICKUP_SALES_ORDER'
+                  AND direct_line.metadata ->> 'pickupStockIssue' = 'true')
+               )
+          ) portions
       ) movement_line ON true
       LEFT JOIN latest_cost cost
         ON cost.inventory_movement_line_id = movement_line.id
@@ -306,7 +411,24 @@ export async function grossMarginReport(adapter, requestContext, filters, wareho
        AND document.document_type IN ('SALE_DELIVERY','SALE_PICKUP')
        AND document.status <> 'reversed'
        AND document.source_document_date BETWEEN $3::date AND $4::date
-  ), return_events AS (
+  )`;
+
+export async function grossMarginReport(adapter, requestContext, filters, warehouseIds) {
+  const params = [requestContext.installationId, warehouseIds, filters.from, filters.to, filters.warehouseId];
+  const eventsCte = `WITH latest_cost AS (
+    SELECT DISTINCT ON (fact.inventory_movement_line_id)
+           fact.inventory_movement_line_id, fact.id AS cost_fact_id,
+           fact.status, fact.value_delta, fact.source_cost_type, fact.metadata,
+           fact.currency_code, fact.rebuild_run_id, run.completed_at AS costing_completed_at
+      FROM inventory.inventory_cost_facts fact
+      JOIN inventory.inventory_cost_rebuild_runs run
+        ON run.installation_id = fact.installation_id
+       AND run.id = fact.rebuild_run_id
+     WHERE fact.installation_id = $1
+       AND fact.warehouse_id = ANY($2::uuid[])
+       AND ($5::uuid IS NULL OR fact.warehouse_id = $5::uuid)
+     ORDER BY fact.inventory_movement_line_id, run.completed_at DESC, fact.rebuild_run_id DESC
+  ), ${DELIVERY_SALES_EVENTS_SQL}, ${DIRECT_SALES_EVENTS_SQL}, return_events AS (
     SELECT 'RETURN'::text AS event_kind,
            adjustment_document.id AS accounting_document_id,
            adjustment_document.source_document_number AS document_number,
@@ -448,7 +570,7 @@ export async function grossMarginReport(adapter, requestContext, filters, wareho
     filters: Object.freeze({ from: filters.from, to: filters.to, warehouseId: filters.warehouseId }),
     basis: Object.freeze({
       revenue: 'recognized receivable lines, net of line discount and excluding tax; received customer returns reverse net revenue proportionally',
-      cogs: 'latest Phase 7 MWA_V1 cost fact by exact inventory movement line; OUT is sign-reversed into positive COGS and return IN becomes negative COGS',
+      cogs: 'latest Phase 7 MWA_V1 cost fact by exact inventory movement line; OUT is sign-reversed into positive COGS and return IN becomes negative COGS; undelivered direct and trip returns reduce the original issue cost; unreconciled trip quantities are cost exceptions',
       comparableCurrency: 'VND only; non-VND sales are surfaced as exceptions and never mixed with VND cost',
       lineage: 'receivable line -> delivery inventory issue line or direct Sales Order inventory movement line -> immutable cost fact; return credit -> return receipt movement line -> immutable cost fact',
     }),

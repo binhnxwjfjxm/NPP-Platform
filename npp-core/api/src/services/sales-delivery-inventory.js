@@ -964,8 +964,8 @@ async function loadReturnSourceLineLocked(client, { installationId, issueLineId 
             delivery_line.item_name_snapshot,
             delivery_line.unit_code_snapshot,
             issue_line.issued_base_quantity,
-            EXISTS (
-              SELECT 1
+            COALESCE((
+              SELECT sum(receivable_line.accepted_base_quantity)
                 FROM accounting.receivable_document_lines receivable_line
                 JOIN accounting.receivable_documents receivable_document
                   ON receivable_document.installation_id = receivable_line.installation_id
@@ -975,7 +975,7 @@ async function loadReturnSourceLineLocked(client, { installationId, issueLineId 
                  AND receivable_document.direction = 'DEBIT'
                  AND receivable_document.document_type IN ('SALE_DELIVERY', 'SALE_PICKUP')
                  AND receivable_document.status <> 'reversed'
-            ) AS has_posted_receivable,
+            ), 0) AS posted_sale_base_quantity,
             COALESCE((
               SELECT sum(CASE
                 WHEN header.status = 'received' THEN COALESCE(receipt.accepted_base_quantity, 0)
@@ -1133,7 +1133,8 @@ export async function executeCreateCustomerReturn({ adapter, requestContext, ide
             || !['dispatched', 'handed_over'].includes(source.delivery_order_status)) {
             return { failed: failure('CUSTOMER_RETURN_SOURCE_NOT_ELIGIBLE', 'Issued source line is not eligible for return') };
           }
-          if (!source.has_posted_receivable) {
+          const sold = parseQuantity(source.posted_sale_base_quantity);
+          if (sold === null || sold <= 0n) {
             return { failed: failure(
               'CUSTOMER_RETURN_RECEIVABLE_NOT_POSTED',
               'Chưa thể nhận hàng khách trả vì phiếu giao chưa phát sinh công nợ. Nếu khách chưa nhận hàng, hãy nhập hàng về tại Đối soát cuối chuyến.',
@@ -1144,8 +1145,8 @@ export async function executeCreateCustomerReturn({ adapter, requestContext, ide
           }
           const issued = parseQuantity(source.issued_base_quantity);
           const claimed = parseQuantity(source.claimed_return_base_quantity);
-          if (issued === null || claimed === null || input.quantity > issued - claimed) {
-            return { failed: failure('CUSTOMER_RETURN_QUANTITY_CONFLICT', 'Requested return exceeds remaining issued quantity', true) };
+          if (issued === null || sold > issued || claimed === null || input.quantity > sold - claimed) {
+            return { failed: failure('CUSTOMER_RETURN_QUANTITY_CONFLICT', 'Số lượng khách trả vượt số hàng thực giao còn được trả.', true) };
           }
           loaded.push(Object.freeze({ input, source }));
         }

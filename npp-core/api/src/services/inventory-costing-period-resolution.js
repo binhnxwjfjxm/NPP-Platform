@@ -111,14 +111,20 @@ export function anomalyFor(row, code, message, details = {}) {
 }
 
 async function resolveHistoricalFact(client, installationId, row, factsByLineId, factsByMovementLine) {
-  const directId = row.line_metadata?.reversedMovementLineId
-    ?? row.line_metadata?.originalMovementLineId
-    ?? row.line_metadata?.originalInventoryMovementLineId;
+  // Trip returns use the immutable receipt/issue relation even for old
+  // movements created before cost lineage was required. Never use arbitrary
+  // movement metadata or a current average when this relation is missing.
+  const directId = row.movement_type === 'LOGISTICS_TRIP_RETURN'
+    ? row.trip_original_movement_line_id
+    : row.line_metadata?.reversedMovementLineId
+      ?? row.line_metadata?.originalMovementLineId
+      ?? row.line_metadata?.originalInventoryMovementLineId;
   if (directId) {
     if (factsByLineId.has(directId)) return factsByLineId.get(directId);
     const canonical = await canonicalFactByMovementLine(client, installationId, directId);
     if (canonical) return canonical;
   }
+  if (row.movement_type === 'LOGISTICS_TRIP_RETURN') return null;
   if (row.reversal_of_movement_id) {
     const key = `${row.reversal_of_movement_id}:${Number(row.line_number)}`;
     if (factsByMovementLine.has(key)) return factsByMovementLine.get(key);
@@ -230,9 +236,12 @@ export async function movementResolution({
         metadata: { originalCostFactId: historical.id },
       };
     }
-    if (['SALES_CUSTOMER_RETURN', 'SALES_MANUAL_UNDELIVERED_RETURN'].includes(row.movement_type)) {
+    if (['SALES_CUSTOMER_RETURN', 'SALES_MANUAL_UNDELIVERED_RETURN', 'LOGISTICS_TRIP_RETURN'].includes(row.movement_type)) {
       return failure(
-        row.movement_type === 'SALES_MANUAL_UNDELIVERED_RETURN' ? 'MANUAL_RETURN_ORIGINAL_COST_MISSING' : 'CUSTOMER_RETURN_ORIGINAL_COST_MISSING',
+        row.movement_type === 'LOGISTICS_TRIP_RETURN'
+            ? 'TRIP_RETURN_ORIGINAL_COST_MISSING'
+            : row.movement_type === 'SALES_MANUAL_UNDELIVERED_RETURN'
+              ? 'MANUAL_RETURN_ORIGINAL_COST_MISSING' : 'CUSTOMER_RETURN_ORIGINAL_COST_MISSING',
         'Hàng nhập trả phải lấy đúng giá vốn từ phiếu xuất gốc',
       );
     }
