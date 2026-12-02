@@ -170,3 +170,28 @@ test('không hủy/chốt/xuất kho khi hàng đợi ghi nháp chưa xác minh'
   assert.match(cancel, /if \(draftOutboxRef\.current \|\| deviceDraftHold \|\| draftSyncInFlight\.current !== null\)/);
   assert.match(lifecycle, /if \(draftOutboxRef\.current \|\| deviceDraftHold\)/);
 });
+
+test('Hàng đợi hỗn hợp combo và hàng lẻ giữ đúng body và khóa khi thử lại', async () => {
+  const { retailComboContextKey, retailComboSelection } = await import('../lib/retail-combo-cart.mjs');
+  const base = newIntent();
+  const snapshot = base.snapshot;
+  const comboId = '22222222-2222-4222-8222-222222222222';
+  const contextKey = retailComboContextKey(snapshot.warehouseId, snapshot.customerMode, snapshot.customerId);
+  const combo = { ...snapshot.cart[0], id: 'combo:' + uuid, quantity: '1', productName: 'Combo',
+    combo: { kind: 'COMBO', comboId, quote: { contextKey, bundleCount: '1',
+      fingerprint: 'a'.repeat(64), unitPriceMinor: '4190000', totalMinor: '4190000', availableBundles: '1' } } };
+  const payload = { ...JSON.parse(base.payloadJson), comboGroups: [retailComboSelection(combo, contextKey)] };
+  const intent = { ...base, snapshot: { ...snapshot, cart: [...snapshot.cart, combo] }, payloadJson: JSON.stringify(payload) };
+  assert.equal(validRetailDraftIntent(intent), true);
+  assert.equal(validRetailDraftIntent({ ...intent, payloadJson: JSON.stringify({ ...payload, comboGroups: [] }) }), false);
+  assert.equal(validRetailDraftIntent({ ...intent, payloadJson: JSON.stringify({ ...payload, comboGroups: [{ ...payload.comboGroups[0], amountMinor: '1' }] }) }), false);
+  assert.equal(validRetailDraftIntent({ ...intent, payloadJson: JSON.stringify({ ...payload, lines: [...payload.lines, { ...payload.lines[0], variantId: comboId }] }) }), false);
+  globalThis.window = { indexedDB: fakeIndexedDb() };
+  try {
+    await enqueueRetailDraftIntent('combo-operator', intent);
+    assert.deepEqual(await readRetailDraftIntent('combo-operator'), intent);
+    const retry = await updateRetailDraftIntent('combo-operator', intent.idempotencyKey, 'retry');
+    assert.equal(retry.idempotencyKey, intent.idempotencyKey);
+    assert.equal(retry.payloadJson, intent.payloadJson);
+  } finally { delete globalThis.window; }
+});

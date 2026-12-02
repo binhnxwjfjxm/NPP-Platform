@@ -2,7 +2,9 @@
 import { createIdempotencyKey } from '@npp/contracts';
 import { clearRetailLocalDraft, readRetailLocalDraft, writeRetailLocalDraft, validRetailDraftIdentity, type RetailLocalDraft } from '../lib/retail-local-draft';
 import { enqueueRetailDraftIntent, readRetailDraftIntent, updateRetailDraftIntent, validRetailDraftIntent, type RetailDraftIntent } from '../lib/retail-draft-outbox';
-import { activeDraftRevision, checkoutLinesMatch, draftMatchesRetailContext, draftMatchesQueuedIntent, projectedRetailDraftTotal, sameSavedDraft } from '../lib/retail-order-consistency.mjs';
+import { activeDraftRevision, retailSavedCartMatches, draftMatchesRetailContext, draftMatchesQueuedIntent, projectedRetailDraftTotal, sameSavedDraft } from '../lib/retail-order-consistency.mjs';
+import { retailComboContextKey, retailComboQuoteCurrent, retailComboSelection, currentRetailOrderVersion, splitRetailSavedVersion, comboCartFromSavedGroup, matchRetailComboGroups, rebaseRetailComboCart, retailComboStockStatus, retailReceiptLines, type RetailComboStockStatus, type RetailComboCartFacts, type RetailSavedComboGroup } from '../lib/retail-combo-cart.mjs';
+import { RetailComboPicker, type RetailComboOption } from './retail-combo-picker';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { PrinterSettingsPanel } from './printer-settings-panel';
 import { captureReceiptPng, shareReceiptPng } from '../lib/retail-receipt-image';
@@ -101,20 +103,28 @@ type Order = {
         versionNumber: string;
         revision: string;
         status?: string;
+        total?: string;
         lines?: OrderLine[];
+        comboGroups?: RetailSavedComboGroup[];
+        comboSnapshotInvalid?: boolean;
     }[];
 };
 type CartLine = Product & {
+    combo?: RetailComboCartFacts;
     quantity: string;
     taxMode: 'EXCLUSIVE' | 'INCLUSIVE';
     taxRate: string;
 };
 type Availability = {
     variantId: string;
+    salesOrderLineId?: string;
+    comboCheckoutStock?: { revision: string; status: RetailComboStockStatus };
     availabilityStatus: 'AVAILABLE' | 'UNAVAILABLE' | 'NOT_APPLICABLE';
     availableQuantity: string | null;
 };
 type Bootstrap = {
+    comboPreviewEnabled?: boolean;
+    comboCheckoutPreviewEnabled?: boolean;
     settings: {
         defaultTaxMode: 'EXCLUSIVE' | 'INCLUSIVE';
         defaultTaxRate: string;
@@ -257,8 +267,22 @@ function normalizeQuantityInput(value: string | number | null | undefined) {
     const fraction = (match[2] ?? '').replace(/0+$/, '');
     return fraction ? `${whole}.${fraction}` : whole;
 }
-const cartFromOrder = (order: Order): CartLine[] => linesOf(order).map((line) => ({ id: line.variantId, productCode: line.sku, imageKey: null, productName: line.itemName, sku: line.sku, unitCode: line.unitCode, unitName: line.unitName, allowsFractional: line.allowsFractional ?? null, quantity: normalizeQuantityInput(line.quantity), taxMode: line.taxMode, taxRate: line.taxRate }));
-const manualPricesFromOrder = (order: Order): Record<string, string> => Object.fromEntries(linesOf(order).filter((line) => line.priceSource === 'MANUAL_OVERRIDE').map((line) => [line.variantId, normalizeVndInput(line.unitPrice)]));
+function savedOrderHasCombo(order: Order | null) {
+    const version = currentRetailOrderVersion(order);
+    return Boolean(version ? version.comboSnapshotInvalid || version.comboGroups?.length
+        : order?.versions?.some(row => row.comboSnapshotInvalid || row.comboGroups?.length));
+}
+function cartFromOrder(order: Order): CartLine[] {
+    const version = currentRetailOrderVersion(order);
+    const split = !version && savedOrderHasCombo(order) ? null : splitRetailSavedVersion(version, linesOf(order));
+    if (!split) throw new Error('Dữ liệu nhóm combo chưa đầy đủ. Không thể mở để sửa đơn.');
+    const key = retailComboContextKey(order.warehouseId, order.customerMode, order.customerId);
+    return [
+        ...split.looseLines.map((line) => ({ id: line.variantId, productCode: line.sku, imageKey: null, productName: line.itemName, sku: line.sku, unitCode: line.unitCode, unitName: line.unitName, allowsFractional: line.allowsFractional ?? null, quantity: normalizeQuantityInput(line.quantity), taxMode: line.taxMode, taxRate: line.taxRate })),
+        ...split.groups.map(group => comboCartFromSavedGroup(group, key)),
+    ];
+}
+const manualPricesFromOrder = (order: Order): Record<string, string> => Object.fromEntries((splitRetailSavedVersion(currentRetailOrderVersion(order), linesOf(order))?.looseLines ?? []).filter((line) => line.priceSource === 'MANUAL_OVERRIDE').map((line) => [line.variantId, normalizeVndInput(line.unitPrice)]));
 async function api<T>(path: string, init?: RequestInit) {
     // The Company gateway has a 15-second upstream limit, but a disconnected
     // browser can hang before reaching it. Bound the entire client request and
@@ -294,6 +318,13 @@ async function api<T>(path: string, init?: RequestInit) {
         externalSignal?.removeEventListener('abort', abort);
     }
 }
+function loadRetailComboOptions(search: string, signal: AbortSignal) {
+    return api<RetailComboOption[]>('/api/retail/combos?' + new URLSearchParams({ search, limit: '30' }), { signal });
+}
+type RetailComboQuoteResponse = {
+    comboId: string; bundleCount: string; warehouseId: string; taxBasis: 'INCLUSIVE' | 'EXCLUSIVE';
+    finalUnitPriceMinor: string; totals: { total: string }; availableBundles: string; fingerprint: string;
+};
 function normalizedQuantity(value: string, fractional: boolean | null) {
     const n = Number(value);
     if (!Number.isFinite(n) || n <= 0)
@@ -405,6 +436,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     const [orderVisibleCount, setOrderVisibleCount] = useState(ORDER_VISIBLE_STEP);
     const [order, setOrder] = useState<Order | null>(null);
     const [cart, setCart] = useState<CartLine[]>([]);
+    const [comboPickerOpen, setComboPickerOpen] = useState(false);
+    const [comboQuoteErrors, setComboQuoteErrors] = useState<Record<string, { inputKey: string; message: string }>>({});
     const [deviceDraftUserId, setDeviceDraftUserId] = useState<string | null>(null);
     const [deviceDraftReady, setDeviceDraftReady] = useState(false);
     const [deviceDraftOffer, setDeviceDraftOffer] = useState<RetailLocalDraft | null>(null);
@@ -420,6 +453,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     const [available, setAvailable] = useState<Availability[]>([]);
     const [availabilityLoading, setAvailabilityLoading] = useState(false);
     const [availabilityError, setAvailabilityError] = useState<string | null>(null);
+    const [comboStock, setComboStock] = useState<{key: string; status: RetailComboStockStatus; message?: string} | null>(null);
     const [availabilityRetryEpoch, setAvailabilityRetryEpoch] = useState(0);
     const [open, setOpen] = useState(false);
     const [search, setSearch] = useState('');
@@ -549,6 +583,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
                     imageKey: line.imageKey ?? null, barcode: line.barcode ?? null,
                     allowsFractional: line.allowsFractional, quantity: line.quantity,
                     taxMode: line.taxMode, taxRate: line.taxRate,
+                    ...(line.combo ? { combo: line.combo } : {}),
                 })),
                 warehouseId, customerMode, customerId, customerName, policy, note,
                 manualPrices, documentDiscountMode, documentDiscountValue, documentDiscountReason,
@@ -642,6 +677,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
                 return;
             }
             if (revision !== held.draftRevision && !window.confirm('Đơn trên Công Ty đã thay đổi sau khi lưu trên máy. Tiếp tục có thể thay thế nội dung hiện tại bằng giỏ khôi phục. Bạn có chắc không?')) return;
+            if (revision === held.draftRevision && isSavedCartCurrent(latest)) bindSavedComboCart(latest, cart);
+            else prepareLocalComboRebase(latest)();
             setOrder(latest);
             setDeviceDraftHold(null);
             setDraftSaveError(null);
@@ -657,8 +694,34 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         return (!intent.orderId || saved.id === intent.orderId)
             && draftMatchesQueuedIntent(saved, intent.snapshot, JSON.parse(intent.payloadJson), linesOf(saved));
     }
+    function bindSavedComboCart(saved: Order, sentCart: CartLine[]) {
+        const split = splitRetailSavedVersion(currentRetailOrderVersion(saved), linesOf(saved));
+        const bindings = split && matchRetailComboGroups(split.groups, sentCart);
+        if (!bindings?.size) return;
+        setCart(current => current.map(line => {
+            const groupId = bindings.get(line.id);
+            return line.combo && groupId && line.combo.sourceGroupId !== groupId
+                ? { ...line, combo: { ...line.combo, sourceGroupId: groupId } } : line;
+        }));
+    }
+    // Validate the canonical version before discarding a queued operation.
+    // Strict ACK binding is intentionally not used for a partial conflict.
+    function prepareLocalComboRebase(saved: Order) {
+        if (!savedOrderHasCombo(saved) && !cart.some(line => line.combo)) return () => {};
+        const version = currentRetailOrderVersion(saved);
+        const split = version && splitRetailSavedVersion(version);
+        if (!split) throw new Error('Dữ liệu nhóm combo của Công Ty chưa đầy đủ; chưa thể đồng bộ lại.');
+        const savedKey = retailComboContextKey(saved.warehouseId, saved.customerMode, saved.customerId);
+        return () => {
+            setCart(current => rebaseRetailComboCart(split.groups, current, comboContextKey, savedKey));
+            // Removing a stale quote does not change row ID/count/context.
+            // Explicitly restart the quote effect before scheduling a save.
+            setPriceRetryEpoch(value => value + 1);
+        };
+    }
     async function acknowledgeDraftIntent(intent: RetailDraftIntent, saved: Order) {
         if (!intentMatchesCompanyDraft(saved, intent)) return false;
+        bindSavedComboCart(saved, intent.snapshot.cart);
         await updateRetailDraftIntent(deviceDraftUserId!, intent.idempotencyKey, 'ack');
         if (draftOutboxRef.current?.idempotencyKey === intent.idempotencyKey) {
             draftOutboxRef.current = null;
@@ -805,6 +868,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             if (keepLocal && !window.confirm(
                 'Đơn đã thay đổi trên Công Ty. Giữ giỏ trên máy sẽ thay nội dung phiên bản mới. Bạn xác nhận tiếp tục?'
             )) return;
+            const rebaseLocal = keepLocal ? prepareLocalComboRebase(latest) : null;
+            const companyCart = keepLocal ? null : cartFromOrder(latest);
             await updateRetailDraftIntent(deviceDraftUserId, intent.idempotencyKey, 'discard');
             forgetAbandonedDraftKey(intent);
             draftOutboxRef.current = null;
@@ -812,12 +877,13 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             setDeviceDraftHold(null);
             setOrder(latest);
             if (keepLocal) {
+                rebaseLocal?.();
                 lastDraftFingerprint.current = '';
                 setDraftSaveError(null);
                 setDraftSyncEpoch((value) => value + 1);
                 setNotice('Đã chọn giữ giỏ trên máy. Công Ty sẽ kiểm tra lại giá, tồn và phiên bản khi lưu.');
             } else {
-                setCart(cartFromOrder(latest));
+                setCart(companyCart ?? []);
                 setManualPrices(manualPricesFromOrder(latest));
                 setCustomerMode(latest.customerMode);
                 setCustomerId(latest.customerId);
@@ -935,7 +1001,12 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     const canNegativeStockIssue = Boolean(boot?.settings.permissions?.canNegativeStockIssue);
     function priceInputKey(variantId: string, quantity: string) { return [customerMode, customerMode === 'EXISTING' ? customerId : '', variantId, quantity].join(':'); }
     function manualPriceFor(variantId: string) { return String(manualPrices[variantId] ?? '').trim(); }
+    const comboContextKey = retailComboContextKey(warehouseId, customerMode, customerId);
+    const comboCartRows = cart.filter(line => line.combo);
+    const comboQuoteWantedKey = JSON.stringify(comboCartRows.map(line => [line.id, line.quantity, comboContextKey]));
+    const comboQuoteReady = comboCartRows.every(line => Boolean(retailComboQuoteCurrent(line, comboContextKey)));
     function effectiveLineTotal(line: CartLine) {
+        if (line.combo) return Number(retailComboQuoteCurrent(line, comboContextKey)?.totalMinor ?? 0);
         const manual = canPriceOverride ? manualPriceFor(line.id) : '';
         if (/^\d+$/.test(manual)) {
             const quantity = Number(line.quantity);
@@ -979,6 +1050,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             throw new Error('Hãy chọn kho bán.');
         if (!cart.length)
             throw new Error('Hãy chọn ít nhất một sản phẩm.');
+        const selections = comboCartRows.map(line => retailComboSelection(line, comboContextKey));
+        if (selections.some(selection => !selection)) throw new Error('Chưa xác nhận được giá combo.');
         return {
             sourceType: 'MANUAL', customerMode, ...(customerMode === 'EXISTING' ? { customerId } : {}), warehouseId,
             deliveryMode: 'PICKUP', collectionPolicy: policy, currency: 'VND',
@@ -987,7 +1060,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             documentDiscountValue: documentDiscountMode === 'NONE' ? '0' : documentDiscountValue,
             ...(documentDiscountMode !== 'NONE' ? { documentDiscountReason: documentDiscountReason.trim() } : {}),
             ...(revision ? { expectedRevision: revision } : {}),
-            lines: cart.map((line) => {
+            ...(selections.length || savedOrderHasCombo(order) ? { comboGroups: selections } : {}),
+            lines: cart.filter(line => !line.combo).map((line) => {
                 const preview = prices[line.id];
                 const manualPrice = manualPriceFor(line.id);
                 return { variantId: line.id, quantity: line.quantity, taxMode: line.taxMode, taxRate: line.taxRate, ...(preview?.inputKey === priceInputKey(line.id, line.quantity) ? { expectedSystemUnitPriceMinor: preview.finalUnitPriceMinor } : {}), ...(canPriceOverride && /^\d+$/.test(manualPrice) ? { manualUnitPriceMinor: manualPrice } : {}) };
@@ -1004,14 +1078,16 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             documentDiscountMode,
             documentDiscountValue,
             documentDiscountReason,
-            lines: cart.map((line) => [line.id, line.quantity, prices[line.id]?.finalUnitPriceMinor ?? '', manualPriceFor(line.id)]),
+            lines: cart.map((line) => line.combo
+                ? [line.id, line.combo.comboId, line.quantity, retailComboQuoteCurrent(line, comboContextKey)?.fingerprint ?? '']
+                : [line.id, line.quantity, prices[line.id]?.finalUnitPriceMinor ?? '', manualPriceFor(line.id)]),
         });
     }
     const currentDraftFingerprint = draftInputFingerprint();
     const retailContext = { customerMode, customerId, warehouseId, documentDiscountMode, documentDiscountValue };
     function isSavedCartCurrent(saved: Order) {
         return draftMatchesRetailContext(saved, retailContext)
-            && checkoutLinesMatch(linesOf(saved), cart, manualPrices);
+            && retailSavedCartMatches(saved, cart, manualPrices, linesOf(saved));
     }
     function retryPriceChecks() {
         setPriceFailures((current) => Object.fromEntries(
@@ -1054,6 +1130,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
                 && !window.confirm('Đơn nháp đã được sửa ở nơi khác. Lưu lại sẽ thay thế nội dung đang có trên Công Ty bằng giỏ hàng trên máy này. Bạn có muốn tiếp tục?')) {
                 return;
             }
+            if (alreadySaved) bindSavedComboCart(latest, cart);
+            else prepareLocalComboRebase(latest)();
             setOrder(latest);
             lastDraftFingerprint.current = alreadySaved ? currentDraftFingerprint : '';
             setDraftSaveError(null);
@@ -1168,7 +1246,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         for (const row of selected.values())
             wanted.set(row.product.id, row);
         for (const row of cart)
-            wanted.set(row.id, { product: row, quantity: row.quantity });
+            if (!row.combo) wanted.set(row.id, { product: row, quantity: row.quantity });
 
         const pending: Array<{ variantId: string; quantity: string; inputKey: string }> = [];
         for (const row of wanted.values()) {
@@ -1249,6 +1327,41 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         });
     }, [cart, customerId, customerMode, open, priceFailures, prices, products, selected, priceRetryEpoch]);
     useEffect(() => {
+        if (!boot?.comboPreviewEnabled || !warehouseId || (customerMode === 'EXISTING' && !customerId)) return;
+        const pending = comboCartRows.filter(line => !retailComboQuoteCurrent(line, comboContextKey));
+        if (!pending.length) return;
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => {
+            // Sequential bounded quotes keep large carts from flooding the Company.
+            void (async () => {
+                for (const line of pending) {
+                    if (controller.signal.aborted || !line.combo) return;
+                    const inputKey = JSON.stringify([line.id, line.quantity, comboContextKey]);
+                    setComboQuoteErrors(current => { const next = { ...current }; delete next[line.id]; return next; });
+                    try {
+                        const quote = await api<RetailComboQuoteResponse>('/api/retail/combos/' + line.combo.comboId + '/preview', {
+                            method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ warehouseId, bundleCount: line.quantity, ...(customerMode === 'EXISTING' ? { customerId } : {}) }),
+                        });
+                        if (controller.signal.aborted) return;
+                        if (quote.comboId !== line.combo.comboId || quote.bundleCount !== line.quantity || quote.warehouseId !== warehouseId)
+                            throw new Error('Kết quả giá combo không khớp yêu cầu.');
+                        setCart(current => current.map(row => row.id === line.id && row.combo?.comboId === line.combo?.comboId && row.quantity === line.quantity
+                            ? { ...row, taxMode: quote.taxBasis, combo: { ...row.combo!, quote: {
+                                contextKey: comboContextKey, bundleCount: quote.bundleCount, fingerprint: quote.fingerprint,
+                                unitPriceMinor: quote.finalUnitPriceMinor, totalMinor: quote.totals.total, availableBundles: quote.availableBundles,
+                            } } } : row));
+                    } catch (reason) {
+                        if (!controller.signal.aborted)
+                            setComboQuoteErrors(current => ({ ...current, [line.id]: { inputKey, message: errorMessage(reason, 'Chưa tính được giá combo.') } }));
+                    }
+                }
+            })();
+        }, 180);
+        return () => { controller.abort(); window.clearTimeout(timer); };
+    }, [boot?.comboPreviewEnabled, comboQuoteWantedKey, comboContextKey, customerId, customerMode, warehouseId, priceRetryEpoch]);
+    useEffect(() => {
+        if ((comboCartRows.length || savedOrderHasCombo(order)) && (!boot?.comboPreviewEnabled || !comboQuoteReady || currentRetailOrderVersion(order)?.comboSnapshotInvalid)) return;
         if (!deviceDraftReady || deviceDraftStatus === 'unavailable' || deviceDraftOffer || deviceDraftHold || !cart.length || !warehouseId || editPickup || draftSaveError || (order && order.status !== 'draft'))
             return;
         if (draftOutboxRef.current) {
@@ -1257,6 +1370,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             return;
         }
         const pricingReady = cart.every((line) => {
+            if (line.combo) return Boolean(retailComboQuoteCurrent(line, comboContextKey));
             const manualPrice = canPriceOverride ? manualPriceFor(line.id) : '';
             if (/^\d+$/.test(manualPrice)) return true;
             return prices[line.id]?.inputKey === priceInputKey(line.id, line.quantity);
@@ -1335,6 +1449,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
                     setDraftSaveError('Đơn đã nhận phản hồi lưu nhưng danh sách hàng chưa khớp. Hãy bấm Thử lưu lại.');
                     return;
                 }
+                bindSavedComboCart(next, cart);
                 lastDraftFingerprint.current = fingerprint;
                 draftSyncRecoveryAttempts.current.delete(fingerprint);
                 setDraftSaveError(null);
@@ -1401,7 +1516,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             });
         }, 360);
         return () => window.clearTimeout(timer);
-    }, [cart, canPriceOverride, customerId, customerMode, documentDiscountMode, documentDiscountReason, documentDiscountValue, draftSyncEpoch, draftSaveError, deviceDraftStatus, deviceDraftReady, deviceDraftUserId, deviceDraftOffer, deviceDraftHold, draftOutbox, editPickup, keyFor, manualPrices, note, order, policy, prices, warehouseId, currentDraftFingerprint]);
+    }, [cart, canPriceOverride, customerId, customerMode, documentDiscountMode, documentDiscountReason, documentDiscountValue, draftSyncEpoch, draftSaveError, deviceDraftStatus, deviceDraftReady, deviceDraftUserId, deviceDraftOffer, deviceDraftHold, draftOutbox, editPickup, keyFor, manualPrices, note, order, policy, prices, warehouseId, currentDraftFingerprint, boot?.comboPreviewEnabled, comboQuoteReady]);
     useEffect(() => {
         if (!order?.id || order.status !== 'confirmed' || editPickup)
             return;
@@ -1427,12 +1542,13 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     useEffect(() => {
         if (!cart.length || !warehouseId || (order && order.status !== 'draft' && !editPickup))
             return;
+        const variantIds = cart.filter(line => !line.combo).map(line => line.id);
+        if (!variantIds.length) { setAvailable([]); setAvailabilityLoading(false); setAvailabilityError(null); return; }
         const controller = new AbortController();
         setAvailabilityLoading(true);
         setAvailabilityError(null);
         setAvailable([]);
         const timer = window.setTimeout(() => {
-            const variantIds = cart.map((line) => line.id);
             const salesOrderId = order?.id && order.warehouseId === warehouseId ? order.id : null;
             void api<Availability[]>('/api/retail/availability', {
                 method: 'POST',
@@ -1514,6 +1630,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     }, [scannerOpen]);
     const byVariant = useMemo(() => new Map(available.map((item) => [item.variantId, item])), [available]);
     const lineItems = linesOf(order);
+    const hasCombo = comboCartRows.length > 0 || savedOrderHasCombo(order);
     const editable = !order || order.status === 'draft' || editPickup;
     const editingDraft = editable && (!order || order.status === 'draft' || editPickup);
     const total = order ? Number(order.total || 0) : 0;
@@ -1527,11 +1644,26 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         && draftSyncInFlight.current === null
         && !draftSyncPending.current
         && isSavedCartCurrent(order));
+    const comboCheckoutLocked = hasCombo && !boot?.comboCheckoutPreviewEnabled;
+    const comboPrintLocked = hasCombo && !boot?.comboPreviewEnabled;
+    const comboStockKey = hasCombo && syncedDraft && order?.status === 'draft' && boot?.comboCheckoutPreviewEnabled
+        ? JSON.stringify([order.id, order.revision, availabilityRetryEpoch]) : '';
+    useEffect(() => {
+        if (!comboStockKey || !order) { setComboStock(null); return; }
+        const controller = new AbortController();
+        const source = order;
+        void api<Availability[]>(`/api/retail/orders/${source.id}/availability`, { signal: controller.signal }).then(rows => {
+            if (!controller.signal.aborted) setComboStock({ key: comboStockKey, status: retailComboStockStatus(source, rows) });
+        }).catch((reason: unknown) => {
+            if (!controller.signal.aborted) setComboStock({ key: comboStockKey, status: 'UNAVAILABLE', message: errorMessage(reason, 'Chưa kiểm tra được tổng nhu cầu kho của đơn combo.') });
+        });
+        return () => controller.abort();
+    }, [comboStockKey]);
     const totalLabel = editingDraft
-        ? money.format(cart.length ? (syncedDraft ? total : projectedGrandTotal) : 0)
+        ? hasCombo && !syncedDraft && (!comboQuoteReady || documentDiscountMode !== 'NONE') ? 'Chờ Công Ty tính' : money.format(cart.length ? (syncedDraft ? total : projectedGrandTotal) : 0)
         : money.format(total);
     const subtotalLabel = editingDraft
-        ? money.format(cart.length ? (syncedDraft ? Number(order?.subtotal ?? total) : cartTotal) : 0)
+        ? hasCombo && !syncedDraft && !comboQuoteReady ? 'Chờ tính giá' : money.format(cart.length ? (syncedDraft ? Number(order?.subtotal ?? total) : cartTotal) : 0)
         : money.format(Number(order?.subtotal ?? total));
     const discountTotal = Number(order?.discountTotal ?? 0);
     const discountDisplayLabel = editingDraft && !cart.length
@@ -1550,7 +1682,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         return count + (preview.appliedRules ?? []).filter((rule) => rule.priceListType === 'PROMOTION').length;
     }, 0);
     const stage = progressStage(order);
-    const canEditPickup = order?.status === 'confirmed' && !STOCK_ISSUED_FULFILLMENT_STATUSES.has(order.fulfillmentStatus);
+    const canEditPickup = !hasCombo && order?.status === 'confirmed' && !STOCK_ISSUED_FULFILLMENT_STATUSES.has(order.fulfillmentStatus);
     const orderDateRangeInvalid = Boolean(orderDateFrom && orderDateTo && orderDateFrom > orderDateTo);
     const normalizedOrderSearch = orderSearch.trim().toLocaleLowerCase('vi-VN');
     const filteredOrders = [...orders].filter((item) => {
@@ -1571,11 +1703,21 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     const todayRevenue = todayOrders.filter((item) => item.status === 'closed').reduce((sum, item) => sum + Number(item.total || 0), 0);
     const pendingOrders = orders.filter((item) => item.status === 'draft' || item.status === 'confirmed');
     const recentOrders = [...orders].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt)).slice(0, 4);
-    const stockRows = editingDraft ? cart.map((line) => ({ variantId: line.id, quantity: line.quantity, name: line.productName })) : lineItems.map((line) => ({ variantId: line.variantId, quantity: line.quantity, name: line.itemName }));
+    const stockRows = editingDraft ? cart.filter(line => !line.combo).map((line) => ({ variantId: line.id, quantity: line.quantity, name: line.productName })) : lineItems.map((line) => ({ variantId: line.variantId, quantity: line.quantity, name: line.itemName }));
     const shortageRows = stockRows.filter((line) => isShortage(byVariant.get(line.variantId), line.quantity));
-    const stockGatePending = Boolean(order && !['closed', 'cancelled'].includes(order.status)
-        && (availabilityLoading || (!availabilityError && stockRows.some((line) => !byVariant.has(line.variantId)))));
-    const stockGateError = Boolean(order && !['closed', 'cancelled'].includes(order.status) && availabilityError);
+    const comboStockCurrent = comboStock?.key === comboStockKey ? comboStock : null;
+    const comboStockError = comboStockKey && comboStockCurrent?.status === 'UNAVAILABLE'
+        ? comboStockCurrent.message ?? 'Chưa xác minh được tổng nhu cầu kho của đơn combo.' : null;
+    const comboStockShortage = Boolean(comboStockKey && comboStockCurrent?.status === 'SHORTAGE');
+    // Draft combo uses the aggregate canonical check (all physical members
+    // plus loose rows), never the independent per-SKU hints. Confirmed combo
+    // uses the locked canonical issue transaction, not a duplicate-SKU map.
+    const stockGatePending = hasCombo
+        ? Boolean(comboStockKey && !comboStockCurrent)
+        : Boolean(order && !['closed', 'cancelled'].includes(order.status)
+            && (availabilityLoading || (!availabilityError && stockRows.some((line) => !byVariant.has(line.variantId)))));
+    const stockGateError = hasCombo ? Boolean(comboStockError)
+        : Boolean(order && !['closed', 'cancelled'].includes(order.status) && availabilityError);
     const pricePreviewFailed = cart.some((line) =>
         priceFailures[line.id]?.inputKey === priceInputKey(line.id, line.quantity)
         && priceFailures[line.id]?.code === 'PRICE_PREVIEW_FAILED'
@@ -1583,8 +1725,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     const pickerPricePreviewFailed = open && products.some((product) =>
         priceFailures[product.id]?.inputKey === priceInputKey(product.id, selected.get(product.id)?.quantity ?? '1')
         && priceFailures[product.id]?.code === 'PRICE_PREVIEW_FAILED');
-    const stockBlocked = shortageRows.length > 0 && !canNegativeStockIssue;
-    const stockGateText = shortageRows.length > 0
+    const stockBlocked = (hasCombo ? comboStockShortage : shortageRows.length > 0) && !canNegativeStockIssue;
+    const stockGateText = comboStockShortage ? 'Tổng nhu cầu combo và hàng lẻ vượt Khả dụng của kho. Công Ty sẽ kiểm tra chính sách xuất kho.' : hasCombo ? stockGatePending ? 'Đang kiểm tra tổng nhu cầu kho của đơn combo.' : null : shortageRows.length > 0
         ? canNegativeStockIssue
             ? `Khả dụng chưa đủ: ${shortageRows.map((line) => line.name).join(', ')}. Khi Xuất kho, Công Ty sẽ kiểm tra quyền xuất vượt tồn và chính sách kho.`
             : `Chưa đủ Khả dụng: ${shortageRows.map((line) => line.name).join(', ')}.`
@@ -1593,6 +1735,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     const showPrintLineTable = SALES_ORDER_PRINT_LINE_FIELDS.some((key) => visiblePrintFields.has(key));
     const showPrintProductColumn = visiblePrintFields.has('line_item') || visiblePrintFields.has('line_sku');
     const printOrder = printSourceOrder ?? order;
+    const printLines = retailReceiptLines(printOrder) ?? [];
     // Both order details and order history already use this single print preview.
     // Capture the existing document once, ahead of the user's gesture, so iOS
     // can open its native file Share Sheet immediately when the icon is tapped.
@@ -1654,6 +1797,14 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             delete next[id];
             return next;
         });
+    }
+    function addComboToCart(option: RetailComboOption) {
+        if (!boot?.comboPreviewEnabled || checkoutLockRef.current || editPickup || (order && order.status !== 'draft')) return;
+        if (comboCartRows.length >= 50) { setError('Một đơn không được có quá 50 nhóm combo.'); return; }
+        const id = 'combo:' + crypto.randomUUID();
+        lastDraftFingerprint.current = '';
+        setCart(current => [...current, { id, productCode: option.sku, productName: option.name, sku: option.sku, unitCode: '', unitName: option.unitName, allowsFractional: false, quantity: '1', taxMode: boot.settings.defaultTaxMode, taxRate: boot.settings.defaultTaxRate, combo: { kind: 'COMBO', comboId: option.comboId } }]);
+        setComboPickerOpen(false);
     }
     function removeCartLine(id: string) {
         if (checkoutLockRef.current) return;
@@ -1795,7 +1946,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     }
     function assertStockGate(actionLabel: string) {
         if (stockGateError) {
-            setError(`${availabilityError} Hãy bấm Thử lại tồn kho trước khi ${actionLabel.toLowerCase()}.`);
+            setError(`${comboStockError ?? availabilityError} Hãy bấm Thử lại tồn kho trước khi ${actionLabel.toLowerCase()}.`);
             return false;
         }
         if (stockGatePending) {
@@ -1973,6 +2124,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     }
     async function checkout() {
         if (!order || checkoutLockRef.current || busy !== null) return;
+        if (comboCheckoutLocked) { setError('Đơn combo đang thử nghiệm; chưa mở thanh toán.'); return; }
         if (draftOutboxRef.current || deviceDraftHold) {
             setError('Đơn vẫn đang chờ đồng bộ Công Ty. Chưa thể chốt, xuất kho hoặc thanh toán.');
             return;
@@ -2005,6 +2157,11 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
                     || latest.revision !== current.revision || !isSavedCartCurrent(latest)) {
                     throw new Error('Đơn đã thay đổi hoặc chưa lưu đủ SKU/số lượng/giá. Chưa chốt đơn; hãy kiểm tra và lưu lại.');
                 }
+                if (savedOrderHasCombo(latest)) {
+                    const stock = retailComboStockStatus(latest, await api<Availability[]>(`/api/retail/orders/${latest.id}/availability`));
+                    if (stock === 'UNAVAILABLE' || (stock === 'SHORTAGE' && !canNegativeStockIssue))
+                        throw new Error('Tổng nhu cầu kho của đơn combo chưa đủ hoặc chưa xác minh được. Chưa chốt đơn.');
+                }
                 current = latest;
                 setCheckoutStage('Đang chốt đơn…');
                 const intent = 'current-order';
@@ -2034,6 +2191,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
                 setOrder(current);
             }
             if (current.status === 'confirmed' && STOCK_ISSUED_FULFILLMENT_STATUSES.has(current.fulfillmentStatus)) {
+                if ((hasCombo || savedOrderHasCombo(current)) && ['partially_issued', 'partially_fulfilled'].includes(current.fulfillmentStatus))
+                    throw new Error('Đơn combo chưa xuất kho đầy đủ; chưa thể hoàn thành để thu tiền.');
                 const intent = 'current-order';
                 setCheckoutStage('Đang hoàn thành đơn…');
                 current = await api<Order>(`/api/retail/orders/${current.id}/complete`, {
@@ -2099,6 +2258,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         setError(null);
         try {
             const next = await api<Order>(`/api/retail/orders/${id}`);
+            const nextCart = next.status === 'draft' ? cartFromOrder(next) : [];
             setDeviceDraftHold(null);
             setOrder(next);
             setAvailable([]);
@@ -2113,7 +2273,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             setDocumentDiscountValue(next.documentDiscountValue ?? '0');
             setDocumentDiscountReason(next.documentDiscountReason ?? '');
             setPolicy(next.collectionPolicy);
-            setCart(next.status === 'draft' ? cartFromOrder(next) : []);
+            setCart(nextCart);
             setQuantityInputs({});
             setPrices({});
             setPriceFailures({});
@@ -2154,6 +2314,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     }
     function buildOrderPrintPayload(sourceOrder: Order, template: PrintTemplate | null, settings: PrinterSettings) {
         const visibleFields = new Set(template?.visibleFieldKeys ?? ['line_no', 'line_item', 'line_quantity', 'line_unit', 'line_unit_price', 'line_total', 'total_total']);
+        const receiptLines = retailReceiptLines(sourceOrder);
+        if (!receiptLines) throw new Error('Dữ liệu phiếu không khớp đơn đã lưu.');
         return buildSalesOrderPrintPayload({
             paper: settings.paper,
             copies: settings.copies,
@@ -2166,7 +2328,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             warehouse: sourceOrder.warehouseName,
             date: dateLabel(sourceOrder.updatedAt),
             visibleFields,
-            lines: linesOf(sourceOrder).map((line) => ({
+            lines: receiptLines.map((line) => ({
                 itemName: line.itemName,
                 sku: line.sku,
                 quantity: formatQuantity(line.quantity),
@@ -2228,6 +2390,9 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         if (!currentVersion || !Array.isArray(currentVersion.lines) || currentVersion.lines.length === 0) {
             throw new Error('Không có dòng hàng của phiên bản đơn đã lưu; chưa thể in phiếu.');
         }
+        if (savedOrderHasCombo(sourceOrder) && !boot?.comboPreviewEnabled)
+            throw new Error('Mẫu phiếu combo chưa được mở.');
+        if (!retailReceiptLines(sourceOrder)) throw new Error('Dữ liệu nhóm hàng hoặc tổng tiền đã lưu không khớp; chưa thể in phiếu.');
         setError(null);
         setPrintSourceOrder(sourceOrder);
         try {
@@ -2260,6 +2425,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     }
     async function openPrintPreview() {
         if (!order || checkoutLockRef.current) return;
+        if (comboPrintLocked) { setError('Mẫu phiếu combo chưa được mở.'); return; }
         if (order.status === 'draft' && !syncedDraft) {
             setError('Đơn chưa lưu đủ sản phẩm. Hãy kiểm tra việc lưu nháp trước khi in phiếu.');
             return;
@@ -2538,6 +2704,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
           <button className="pos-product-search-trigger" type="button" disabled={busy === 'checkout'} onClick={() => { setSelected(new Map()); setMultiSelectMode(true); setSearch(''); setOpen(true); }}>
             <span aria-hidden="true">⌕</span><strong>Tìm và thêm sản phẩm vào đơn</strong><b aria-hidden="true">▦</b>
           </button>
+          {boot?.comboPreviewEnabled && !editPickup ? <button className="pos-product-search-trigger" type="button" disabled={!warehouseId || busy !== null} onClick={() => setComboPickerOpen(true)}><span aria-hidden="true">＋</span><strong>Tìm và thêm combo</strong><b aria-hidden="true">›</b></button> : null}
           <div className="pos-option-list">
             <button className="pos-option-row" type="button" disabled={!boot?.canBrowseCompanyCustomers || busy === 'checkout'} onClick={() => { setCustomerSearch(''); setCustomerResults([]); setCustomerPickerOpen(true); }}>
               <span className="pos-option-icon" aria-hidden="true">♙</span><span><small>Khách hàng</small><strong>{currentCustomerName}</strong></span>{boot?.canBrowseCompanyCustomers ? <b aria-hidden="true">›</b> : <em>Khách lẻ</em>}
@@ -2556,9 +2723,10 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             </button>
           </div>
         </> : <div className="order-facts"><span>Khách hàng <strong>{order?.customerName}</strong></span><span>Kho bán <strong>{order?.warehouseName}</strong></span>{order?.note ? <span>Ghi chú <strong>{order.note}</strong></span> : null}</div>}
+        {hasCombo ? <p className="edit-hint">{comboCheckoutLocked ? 'Đơn combo đang thử nghiệm. Có thể lưu nháp; chưa mở thanh toán.' : 'Đơn combo thử nghiệm. Công Ty kiểm tra tổng nhu cầu kho và tiền theo đơn đã lưu.'}</p> : null}
         {editPickup ? <p className="edit-hint">Đơn đang được điều chỉnh. Lưu thay đổi sẽ giữ trạng thái Đã chốt.</p> : null}
         {stockGateText ? <p className={`stock-gate ${stockBlocked ? 'blocked' : ''}`} role={stockBlocked ? 'alert' : 'status'}>{stockGateText}</p> : null}
-        {stockGateError ? <p className="stock-gate blocked" role="alert">{availabilityError} <button type="button" onClick={retryAvailability}>Thử lại tồn kho</button></p> : null}
+        {stockGateError ? <p className="stock-gate blocked" role="alert">{comboStockError ?? availabilityError} <button type="button" onClick={retryAvailability}>Thử lại tồn kho</button></p> : null}
         {pricePreviewFailed ? <p className="stock-gate blocked" role="alert">Không tải được giá bán. <button type="button" onClick={retryPriceChecks}>Thử lại giá bán</button></p> : null}
         {draftSaveError && editingDraft ? <p className="stock-gate blocked" role="alert">{draftSaveError} <button type="button" disabled={busy !== null} onClick={() => void retryDraftSave()}>{busy === 'draft-reconcile' ? 'Đang kiểm tra đơn…' : 'Thử lưu lại'}</button></p> : null}
         {editingDraft && cart.length > 0 && syncedDraft ? <p className="stock-gate" role="status">Đã lưu đủ {cart.length} sản phẩm trên Công Ty.</p> : null}
@@ -2569,6 +2737,12 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
                 const availability = byVariant.get(line.variantId);
                 return <article className={`cart-row cart-row-saved compact-product-card ${isShortage(availability, line.quantity) ? 'stock-shortage' : ''}`} key={line.id}>{productPicture(lineImages[line.variantId], line.itemName)}<div className="line-main"><strong>{line.itemName}</strong><span>SKU: {line.sku}</span><em>{displayUnit(line.unitName, line.unitCode)}</em><small>Khả dụng {availabilityLabel(availability, availabilityLoading)}</small>{isShortage(availability, line.quantity) ? <small className="shortage-text">Cần {formatQuantity(line.quantity)} · hiện có {availabilityLabel(availability)}</small> : null}</div><dl><div><dt>SL</dt><dd>{formatQuantity(line.quantity)}</dd></div><div><dt>Đơn giá</dt><dd>{money.format(Number(line.unitPrice))}</dd></div><div><dt>Thành tiền</dt><dd>{money.format(Number(line.lineTotal))}</dd></div></dl></article>;
             }) : cart.map((line) => {
+                if (line.combo) {
+                    const quote = retailComboQuoteCurrent(line, comboContextKey);
+                    const failure = comboQuoteErrors[line.id];
+                    const failed = !quote && failure?.inputKey === JSON.stringify([line.id, line.quantity, comboContextKey]);
+                    return <article className="cart-row editable compact-product-card" key={line.id}>{productPicture(undefined, line.productName)}<div className="line-main"><strong>{line.productName}</strong><span>Combo · {line.sku}</span><em>{line.unitName}</em><small>{quote?.availableBundles != null ? 'Khả dụng riêng combo: ' + quote.availableBundles + ' bộ' : quote ? 'Giá đã lưu; tồn kiểm tra khi chốt' : 'Đang kiểm tra giá và tồn'}</small>{failed ? <small className="shortage-text" role="alert">{failure.message} <button type="button" onClick={() => setPriceRetryEpoch(value => value + 1)}>Thử lại</button></small> : null}</div><div className="quantity-stepper"><button type="button" aria-label={'Giảm ' + line.productName} disabled={!boot?.comboPreviewEnabled} onClick={() => stepCartQuantity(line.id, String(Number(line.quantity) - 1), false)}>−</button><input inputMode="numeric" aria-label={'Số bộ ' + line.productName} disabled={!boot?.comboPreviewEnabled} value={quantityInputs[line.id] ?? line.quantity} onChange={event => updateCartQuantity(line.id, event.target.value, false)} onBlur={() => clearQuantityInput(line.id)}/><button type="button" aria-label={'Tăng ' + line.productName} disabled={!boot?.comboPreviewEnabled} onClick={() => stepCartQuantity(line.id, String(Number(line.quantity) + 1), false)}>+</button></div><dl><div><dt>Giá bộ</dt><dd>{quote ? money.format(Number(quote.unitPriceMinor)) : '—'}</dd></div><div><dt>Thành tiền</dt><dd>{quote ? money.format(Number(quote.totalMinor)) : '—'}</dd></div></dl><button className="remove-line" type="button" disabled={!boot?.comboPreviewEnabled} aria-label={'Xóa ' + line.productName} onClick={() => removeCartLine(line.id)}>Xóa</button></article>;
+                }
                 const availability = byVariant.get(line.id);
                 const inputKey = priceInputKey(line.id, line.quantity);
                 const preview = prices[line.id]?.inputKey === inputKey ? prices[line.id] : null;
@@ -2589,8 +2763,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         {editPickup ? <button className="primary-action" type="button" disabled={busy !== null || stockBlocked || stockGatePending || stockGateError || !cart.length} onClick={() => void savePickupEdit()}>{busy === 'save' ? 'Đang lưu…' : 'Lưu thay đổi'}</button> : order ? <>
           {canEditPickup ? <button className="secondary-action" type="button" disabled={busy !== null} onClick={beginPickupEdit}>Sửa đơn</button> : null}
           {canCancelCurrentOrder ? <button className="retail-cancel-action" type="button" disabled={busy !== null} onClick={openCancelDialog}>Hủy đơn</button> : null}
-          <button className="secondary-action" type="button" disabled={busy !== null || (order.status === 'draft' && !syncedDraft)} onClick={() => void openPrintPreview()}>{busy === 'print-current' ? 'Đang tải phiếu…' : 'In phiếu'}</button>
-          <button className="primary-action pos-checkout-action" type="button" disabled={busy !== null || order.status === 'cancelled' || (order.status === 'closed' && order.settlementStatus === 'paid') || (editingDraft && !cart.length) || (order.status === 'draft' && (!syncedDraft || Boolean(draftSaveError))) || stockBlocked || stockGatePending || stockGateError || pricePreviewFailed} onClick={() => void checkout()}>{busy === 'checkout' ? 'Đang xử lý…' : order.status === 'draft' && !syncedDraft ? 'Đang lưu đơn…' : order.status === 'cancelled' ? 'Đơn đã hủy' : order.status === 'closed' && order.settlementStatus === 'paid' ? 'Đã thanh toán' : 'Thanh toán'}</button>
+          <button className="secondary-action" type="button" disabled={comboPrintLocked || busy !== null || (order.status === 'draft' && !syncedDraft)} onClick={() => void openPrintPreview()}>{busy === 'print-current' ? 'Đang tải phiếu…' : 'In phiếu'}</button>
+          <button className="primary-action pos-checkout-action" type="button" disabled={comboCheckoutLocked || busy !== null || order.status === 'cancelled' || (order.status === 'closed' && order.settlementStatus === 'paid') || (editingDraft && !cart.length) || (order.status === 'draft' && (!syncedDraft || Boolean(draftSaveError))) || stockBlocked || stockGatePending || stockGateError || pricePreviewFailed} onClick={() => void checkout()}>{busy === 'checkout' ? 'Đang xử lý…' : order.status === 'draft' && !syncedDraft ? 'Đang lưu đơn…' : order.status === 'cancelled' ? 'Đơn đã hủy' : order.status === 'closed' && order.settlementStatus === 'paid' ? 'Đã thanh toán' : 'Thanh toán'}</button>
         </> : cart.length ? <button className="primary-action pos-checkout-action" type="button" disabled>{pricePreviewFailed ? 'Chưa tải được giá' : 'Đang chuẩn bị đơn…'}</button> : <button className="primary-action pos-checkout-action" type="button" disabled>Thanh toán</button>}
       </section>
     </> : null}
@@ -2627,10 +2801,11 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
       <div className="customer-choice-list">{boot?.warehouses.map((warehouse) => <button className={`customer-choice ${warehouseId === warehouse.id ? 'selected' : ''}`} type="button" key={warehouse.id} onClick={() => { lastDraftFingerprint.current = ''; setWarehouseId(warehouse.id); setWarehousePickerOpen(false); }}><span><strong>{warehouse.name}</strong><small>{warehouse.code}</small></span><b>{warehouseId === warehouse.id ? '✓' : '›'}</b></button>)}</div>
     </div></section> : null}
 
+    {comboPickerOpen && boot?.comboPreviewEnabled ? <RetailComboPicker load={loadRetailComboOptions} onSelect={addComboToCart} onClose={() => setComboPickerOpen(false)} /> : null}
     {priceDetailsOpen ? <section className="dialog-backdrop pos-dialog-backdrop" role="dialog" aria-modal="true" aria-label="Giá bán và khuyến mãi"><div className="pos-sheet sheet-enter">
       <header><div><p className="section-kicker">GIÁ BÁN</p><h2>Giá & khuyến mãi</h2></div><button className="text-action" type="button" onClick={() => setPriceDetailsOpen(false)}>Đóng</button></header>
       <p className="pos-sheet-help">Giá được Công Ty tự tính theo kênh Retail{customerMode === 'EXISTING' ? ', nhóm khách và khách hàng đã chọn' : ''}. Khuyến mãi phù hợp được áp dụng tự động.</p>
-      <div className="price-rule-list">{cart.map((line) => { const cached = prices[line.id]; const preview = cached?.inputKey === priceInputKey(line.id, line.quantity) ? cached : null; const rules = preview?.appliedRules ?? []; return <article className="price-rule-card" key={line.id}><header><strong>{line.productName}</strong><b>{preview ? money.format(Number(preview.finalUnitPriceMinor)) : 'Đang tính'}</b></header>{rules.length ? <ul>{rules.map((rule, index) => <li key={`${line.id}-${rule.priceListCode ?? 'rule'}-${index}`}><span>{rule.priceListType === 'PROMOTION' ? 'Khuyến mãi' : rule.priceListType === 'CUSTOMER' ? 'Giá riêng khách' : rule.priceListType === 'CUSTOMER_GROUP' ? 'Giá nhóm khách' : rule.priceListType === 'CHANNEL' ? 'Giá kênh' : 'Chính sách giá'}</span><strong>{rule.priceListCode ?? 'Đang áp dụng'}</strong></li>)}</ul> : <small>Giá bán lẻ theo chính sách Retail.</small>}</article>; })}{cart.length === 0 ? <p className="empty-cart">Chọn sản phẩm để xem giá đang áp dụng.</p> : null}</div>
+      <div className="price-rule-list">{cart.map((line) => { if (line.combo) { const quote = retailComboQuoteCurrent(line, comboContextKey); return <article className="price-rule-card" key={line.id}><header><strong>{line.productName} · Combo</strong><b>{quote ? money.format(Number(quote.unitPriceMinor)) : 'Chưa có giá'}</b></header><small>Giá trọn bộ do Công Ty xác định.</small></article>; } const cached = prices[line.id]; const preview = cached?.inputKey === priceInputKey(line.id, line.quantity) ? cached : null; const rules = preview?.appliedRules ?? []; return <article className="price-rule-card" key={line.id}><header><strong>{line.productName}</strong><b>{preview ? money.format(Number(preview.finalUnitPriceMinor)) : 'Đang tính'}</b></header>{rules.length ? <ul>{rules.map((rule, index) => <li key={`${line.id}-${rule.priceListCode ?? 'rule'}-${index}`}><span>{rule.priceListType === 'PROMOTION' ? 'Khuyến mãi' : rule.priceListType === 'CUSTOMER' ? 'Giá riêng khách' : rule.priceListType === 'CUSTOMER_GROUP' ? 'Giá nhóm khách' : rule.priceListType === 'CHANNEL' ? 'Giá kênh' : 'Chính sách giá'}</span><strong>{rule.priceListCode ?? 'Đang áp dụng'}</strong></li>)}</ul> : <small>Giá bán lẻ theo chính sách Retail.</small>}</article>; })}{cart.length === 0 ? <p className="empty-cart">Chọn sản phẩm để xem giá đang áp dụng.</p> : null}</div>
     </div></section> : null}
 
     {discountOpen ? <section className="dialog-backdrop pos-dialog-backdrop" role="dialog" aria-modal="true" aria-label="Chiết khấu đơn"><div className="pos-sheet sheet-enter">
@@ -2659,7 +2834,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     </section> : null}
     {scannerOpen ? <section className="dialog-backdrop" role="dialog" aria-modal="true"><div className="scanner-dialog sheet-enter"><header><div><p className="section-kicker">QUÉT MÃ</p><h2>Đưa mã vào khung hình</h2></div><button className="text-action" type="button" onClick={() => setScannerOpen(false)}>Đóng</button></header>{scannerMessage ? <p className="notice error">{scannerMessage}</p> : <video className="scanner-video" ref={videoRef} autoPlay muted playsInline/>}</div></section> : null}
     {payment ? <section className="dialog-backdrop payment-screen" role="dialog" aria-modal="true"><div className="payment-dialog sheet-enter lot7-payment"><header><button className="round-icon" type="button" onClick={() => setPayment(false)}>‹</button><div><p className="section-kicker">THANH TOÁN</p><h2>Thu tiền / Nợ</h2></div><span /></header><div className="payment-summary"><span>Tổng thanh toán</span><strong>{money.format(Number(order?.receivableRemainingAmount ?? total))}</strong><div className="payment-balance"><span>Đã thu</span><b>{money.format(Math.max(0, total - Number(order?.receivableRemainingAmount ?? total)))}</b><span>Còn lại</span><b>{money.format(Number(order?.receivableRemainingAmount ?? total))}</b></div></div><div className="payment-methods"><button type="button" className={paymentMethod === 'CASH' ? 'active' : ''} onClick={() => setPaymentMethod('CASH')}>Tiền mặt</button><button type="button" className={paymentMethod === 'BANK_TRANSFER' ? 'active' : ''} onClick={() => setPaymentMethod('BANK_TRANSFER')}>Chuyển khoản</button></div><label>Nhập số tiền nhận<input inputMode="numeric" value={paid} onChange={(event) => setPaid(normalizeVndInput(event.target.value))}/></label><div className="payment-footer"><button className="secondary-action" type="button" disabled={busy === 'settlement'} onClick={() => void settle('0')}>Ghi nợ</button><button className="primary-action" type="button" disabled={busy === 'settlement' || !paid.trim()} onClick={() => void settle()}>{busy === 'settlement' ? 'Đang ghi nhận…' : 'Hoàn tất thu tiền'}</button></div></div></section> : null}
-    {printOpen && printOrder ? <section className={`print-screen paper-${printPaperClass(printPaper)}`} role="dialog" aria-modal="true"><div className="print-toolbar"><button className="round-icon" type="button" onClick={() => { setPrintOpen(false); setPrintSourceOrder(null); }}>‹</button><div><h2>Xem trước phiếu</h2><small>{printTemplate?.name ?? 'Mẫu phiếu'}</small></div><div className="print-toolbar-actions"><button className="receipt-share-action" type="button" aria-label="Chia sẻ phiếu dưới dạng ảnh" title={receiptImageError ?? (receiptImagePending ? 'Đang chuẩn bị phiếu dạng ảnh' : 'Chia sẻ phiếu')} disabled={receiptImagePending} onClick={() => void sharePrintReceipt()}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="5" y="8" width="14" height="13" rx="2"/><path d="M12 16V3m-4 4 4-4 4 4"/></svg></button><button className="primary-action" type="button" onClick={() => void printNow()}>In</button></div></div>{receiptImageError ? <p className="receipt-share-error" role="alert">{receiptImageError}</p> : null}<div className="print-paper-picker"><label>Khổ in<select value={printPaper} onChange={(event) => changePaper(event.target.value as PrintPaper)}><option value="A4">A4</option><option value="A5">A5</option><option value="80mm">80 mm</option><option value="58mm">58 mm</option></select></label><p>{printerSettings.method === 'DIRECT_WIFI' && printerSettings.profile ? `Máy mặc định: ${printerSettings.profile.name}.` : 'Khi bấm In, chọn máy in trong giao diện in của điện thoại.'}</p></div><article ref={receiptDocumentRef} className="print-document" style={{ '--retail-print-font-scale': String(normalizePrintFontSizePercent(printTemplate?.fontSizePercent) / 100) } as CSSProperties}><header>{printTemplate?.heading ? <p>{printTemplate.heading}</p> : null}<h1>{printTemplate?.title ?? printTemplate?.name ?? 'Đơn bán hàng'}</h1>{printTemplate?.subtitle ? <p>{printTemplate.subtitle}</p> : null}<small>{printOrder.number ?? 'Đơn bán hàng'}</small></header><div className="print-meta">{visiblePrintFields.has('customer') ? <p><span>Khách hàng</span><strong>{printOrder.customerName}</strong></p> : null}{visiblePrintFields.has('warehouse') ? <p><span>Kho bán</span><strong>{printOrder.warehouseName}</strong></p> : null}{visiblePrintFields.has('document_date') ? <p><span>Ngày</span><strong>{dateLabel(printOrder.updatedAt)}</strong></p> : null}</div>{showPrintLineTable ? <table><thead><tr>{visiblePrintFields.has('line_no') ? <th>STT</th> : null}{showPrintProductColumn ? <th>{visiblePrintFields.has('line_item') ? 'Sản phẩm' : 'SKU'}</th> : null}{visiblePrintFields.has('line_quantity') ? <th>SL</th> : null}{visiblePrintFields.has('line_unit') ? <th>ĐVT</th> : null}{visiblePrintFields.has('line_unit_price') ? <th>Đơn giá</th> : null}{visiblePrintFields.has('line_total') ? <th>Thành tiền</th> : null}</tr></thead><tbody>{linesOf(printOrder).map((line, index) => <tr key={line.id}>{visiblePrintFields.has('line_no') ? <td>{index + 1}</td> : null}{showPrintProductColumn ? <td>{visiblePrintFields.has('line_item') ? <strong>{line.itemName}</strong> : null}{visiblePrintFields.has('line_sku') ? <small>{line.sku}</small> : null}</td> : null}{visiblePrintFields.has('line_quantity') ? <td>{formatQuantity(line.quantity)}</td> : null}{visiblePrintFields.has('line_unit') ? <td>{displayUnit(line.unitName, line.unitCode)}</td> : null}{visiblePrintFields.has('line_unit_price') ? <td>{money.format(Number(line.unitPrice))}</td> : null}{visiblePrintFields.has('line_total') ? <td className="print-money-value">{money.format(Number(line.lineTotal))}</td> : null}</tr>)}</tbody></table> : null}<footer>{visiblePrintFields.has('total_total') ? <p className="print-grand-total"><span>Tổng cộng</span><strong>{money.format(Number(printOrder.total))}</strong></p> : null}{visiblePrintFields.has('note') ? <p className="print-note"><span>Ghi chú</span><strong>{printOrder.note?.trim() || '—'}</strong></p> : null}{visiblePrintFields.has('signatures') ? <div className="print-signatures"><span>Người lập</span><span>Khách hàng</span></div> : null}</footer></article></section> : null}
+    {printOpen && printOrder ? <section className={`print-screen paper-${printPaperClass(printPaper)}`} role="dialog" aria-modal="true"><div className="print-toolbar"><button className="round-icon" type="button" onClick={() => { setPrintOpen(false); setPrintSourceOrder(null); }}>‹</button><div><h2>Xem trước phiếu</h2><small>{printTemplate?.name ?? 'Mẫu phiếu'}</small></div><div className="print-toolbar-actions"><button className="receipt-share-action" type="button" aria-label="Chia sẻ phiếu dưới dạng ảnh" title={receiptImageError ?? (receiptImagePending ? 'Đang chuẩn bị phiếu dạng ảnh' : 'Chia sẻ phiếu')} disabled={receiptImagePending} onClick={() => void sharePrintReceipt()}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="5" y="8" width="14" height="13" rx="2"/><path d="M12 16V3m-4 4 4-4 4 4"/></svg></button><button className="primary-action" type="button" onClick={() => void printNow()}>In</button></div></div>{receiptImageError ? <p className="receipt-share-error" role="alert">{receiptImageError}</p> : null}<div className="print-paper-picker"><label>Khổ in<select value={printPaper} onChange={(event) => changePaper(event.target.value as PrintPaper)}><option value="A4">A4</option><option value="A5">A5</option><option value="80mm">80 mm</option><option value="58mm">58 mm</option></select></label><p>{printerSettings.method === 'DIRECT_WIFI' && printerSettings.profile ? `Máy mặc định: ${printerSettings.profile.name}.` : 'Khi bấm In, chọn máy in trong giao diện in của điện thoại.'}</p></div><article ref={receiptDocumentRef} className="print-document" style={{ '--retail-print-font-scale': String(normalizePrintFontSizePercent(printTemplate?.fontSizePercent) / 100) } as CSSProperties}><header>{printTemplate?.heading ? <p>{printTemplate.heading}</p> : null}<h1>{printTemplate?.title ?? printTemplate?.name ?? 'Đơn bán hàng'}</h1>{printTemplate?.subtitle ? <p>{printTemplate.subtitle}</p> : null}<small>{printOrder.number ?? 'Đơn bán hàng'}</small></header><div className="print-meta">{visiblePrintFields.has('customer') ? <p><span>Khách hàng</span><strong>{printOrder.customerName}</strong></p> : null}{visiblePrintFields.has('warehouse') ? <p><span>Kho bán</span><strong>{printOrder.warehouseName}</strong></p> : null}{visiblePrintFields.has('document_date') ? <p><span>Ngày</span><strong>{dateLabel(printOrder.updatedAt)}</strong></p> : null}</div>{showPrintLineTable ? <table><thead><tr>{visiblePrintFields.has('line_no') ? <th>STT</th> : null}{showPrintProductColumn ? <th>{visiblePrintFields.has('line_item') ? 'Sản phẩm' : 'SKU'}</th> : null}{visiblePrintFields.has('line_quantity') ? <th>SL</th> : null}{visiblePrintFields.has('line_unit') ? <th>ĐVT</th> : null}{visiblePrintFields.has('line_unit_price') ? <th>Đơn giá</th> : null}{visiblePrintFields.has('line_total') ? <th>Thành tiền</th> : null}</tr></thead><tbody>{printLines.map((line, index) => <tr key={line.id}>{visiblePrintFields.has('line_no') ? <td>{index + 1}</td> : null}{showPrintProductColumn ? <td>{visiblePrintFields.has('line_item') ? <strong>{line.itemName}</strong> : null}{visiblePrintFields.has('line_sku') ? <small>{line.sku}</small> : null}</td> : null}{visiblePrintFields.has('line_quantity') ? <td>{formatQuantity(line.quantity)}</td> : null}{visiblePrintFields.has('line_unit') ? <td>{displayUnit(line.unitName, line.unitCode)}</td> : null}{visiblePrintFields.has('line_unit_price') ? <td>{money.format(Number(line.unitPrice))}</td> : null}{visiblePrintFields.has('line_total') ? <td className="print-money-value">{money.format(Number(line.lineTotal))}</td> : null}</tr>)}</tbody></table> : null}<footer>{visiblePrintFields.has('total_total') ? <p className="print-grand-total"><span>Tổng cộng</span><strong>{money.format(Number(printOrder.total))}</strong></p> : null}{visiblePrintFields.has('note') ? <p className="print-note"><span>Ghi chú</span><strong>{printOrder.note?.trim() || '—'}</strong></p> : null}{visiblePrintFields.has('signatures') ? <div className="print-signatures"><span>Người lập</span><span>Khách hàng</span></div> : null}</footer></article></section> : null}
   </main>
   </>;
 }

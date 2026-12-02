@@ -5,6 +5,7 @@ import * as systemSalesChannelRepository from '../db/repositories/system-sales-c
 import * as warehouseRepository from '../db/repositories/warehouse.js';
 import * as userPreferenceRepository from '../db/repositories/user-preferences.js';
 import { resolveDefaultWarehouseId } from './sales-order-search-preview.js';
+import { comboLifecyclePreviewEnabled } from './sales-order-combo-draft.js';
 
 export * from './sales-order-entry-legacy.js';
 
@@ -195,6 +196,10 @@ export async function getSalesOrderEntrySettings(client, { requestContext }) {
     ok: true,
     settings: Object.freeze({
       ...base.settings,
+      // Advertise only the authenticated Company API's actual confirmation
+      // gate. Ordinary clients and production retain the original contract.
+      ...(requestContext.sourceApp === 'retail-web' && comboLifecyclePreviewEnabled(requestContext)
+        ? { comboCheckoutPreviewEnabled: true } : {}),
       salesChannels: Object.freeze(channels.map((channel) => Object.freeze({
         id: channel.id,
         code: channel.code,

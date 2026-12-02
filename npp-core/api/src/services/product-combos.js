@@ -136,9 +136,9 @@ async function prepareDefinition(client, installationId, id, payload, previous =
   } };
 }
 
-export async function listCombos(client, { installationId, search = '', limit = 100, offset = 0 }) {
+export async function listCombos(client, { installationId, search = '', limit = 100, offset = 0, activeOnly = false }) {
   if (typeof search !== 'string' || search.length > 256 || !Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isInteger(offset) || offset < 0 || offset > 1000000) return failure('INVALID_COMBO_QUERY', 'Bộ lọc combo không hợp lệ');
-  return { ok: true, combos: (await repo.listCombos(client, { installationId, search, limit, offset })).map(mapCombo) };
+  return { ok: true, combos: (await repo.listCombos(client, { installationId, search, limit, offset, activeOnly })).map(mapCombo) };
 }
 export async function searchComboComponents(client, { installationId, search = '', limit = 30, offset = 0 }) {
   if (typeof search !== 'string' || search.length > 256 || !Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isInteger(offset) || offset < 0 || offset > 1000000) {

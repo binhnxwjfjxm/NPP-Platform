@@ -2,6 +2,7 @@ import { createSuccessEnvelope } from '@npp/contracts';
 import { normalizeIdempotencyKey } from '../idempotency.js';
 import { sendError, sendJson, sendSuccess } from '../http-utils.js';
 import * as retailCatalogService from '../services/retail-catalog.js';
+import * as retailComboService from '../services/retail-combos.js';
 import * as retailProductLabelsService from '../services/retail-product-labels.js';
 import * as retailPrintAgentService from '../services/retail-print-agent.js';
 import * as warehouseRepository from '../db/repositories/warehouse.js';
@@ -17,6 +18,15 @@ function statusFor(code) {
   if (['BASE_PRICE_NOT_FOUND', 'VARIANT_NOT_PRICEABLE', 'PRINT_AGENT_OFFLINE', 'PRINT_JOB_NOT_CLAIMED'].includes(code)) return 409;
   return 400;
 }
+
+// Combo-only HTTP semantics must never change existing Retail routes.
+function comboStatusFor(code) {
+  if (['COMBO_PREVIEW_DISABLED', 'COMBO_NOT_FOUND', 'WAREHOUSE_NOT_FOUND', 'CUSTOMER_NOT_FOUND'].includes(code)) return 404;
+  if (['COMBO_NOT_PRICEABLE', 'COMBO_COMPONENT_CHANGED', 'COMBO_REFERENCE_PRICE_REQUIRED'].includes(code)) return 409;
+  return statusFor(code);
+}
+
+export const retailCatalogRouteInternals = Object.freeze({ statusFor, comboStatusFor });
 
 function parseInteger(value, fallback, max) {
   if (value === null) return fallback;
@@ -76,8 +86,8 @@ async function authorize(req, res, options, permission) {
   return ensureWarehouseScopes(options, requestContext);
 }
 
-function sendServiceError(res, result, options) {
-  sendError(res, apiError(result.code, result.message, result.details ?? {}, Boolean(result.retryable), statusFor(result.code)), options.requestId, options.receivedAt);
+function sendServiceError(res, result, options, mapStatus = statusFor) {
+  sendError(res, apiError(result.code, result.message, result.details ?? {}, Boolean(result.retryable), mapStatus(result.code)), options.requestId, options.receivedAt);
 }
 
 async function readLimitedJsonBody(req, maxBytes) {
@@ -354,6 +364,47 @@ export async function handleRetailCatalogRoutes(req, res, options) {
 
   if (await handlePrintAgentMachineRoutes(req, res, options, url)) return true;
   if (await handlePrintAgentEmployeeRoutes(req, res, options, url)) return true;
+
+  // Separate, read-only preview namespace: ordinary SKU and price routes
+  // remain unchanged while Lot D is incomplete.
+  const comboPreviewMatch = url.pathname.match(/^\/api\/retail\/combos\/([^/]+)\/preview$/);
+  if (url.pathname === '/api/retail/combos' || comboPreviewMatch) {
+    res.setHeader('Cache-Control', 'no-store');
+    const search = url.pathname === '/api/retail/combos';
+    if ((search && req.method !== 'GET') || (!search && req.method !== 'POST')) {
+      sendError(res, apiError('METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ', {}, false, 405), options.requestId, options.receivedAt);
+      return true;
+    }
+    const context = await authorize(req, res, options, options.PERMISSIONS.coreProductRead);
+    if (!context) return true;
+    const payload = search ? null : await requestBody(req, res, options, 4096);
+    if (!search && payload === null) return true;
+    let client;
+    try {
+      client = await options.getPool().connect();
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      const result = search
+        ? await retailComboService.searchRetailCombos(client, {
+          requestContext: context, search: url.searchParams.get('search') ?? '',
+          limit: parseInteger(url.searchParams.get('limit'), 30, 50),
+          offset: parseInteger(url.searchParams.get('offset'), 0, 100000),
+        })
+        : await retailComboService.previewRetailCombo(client, {
+          requestContext: context, comboId: comboPreviewMatch[1], payload,
+        });
+      await client.query('COMMIT');
+      if (!result.ok) sendServiceError(res, result, options, comboStatusFor);
+      else sendSuccess(res, search ? result.combos : result.preview, options.requestId, options.receivedAt);
+    } catch (cause) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      sendError(res, apiError(cause.publicMessage ? cause.code : 'RETAIL_COMBO_PREVIEW_UNAVAILABLE',
+        cause.publicMessage ?? 'Chưa thể tải combo hoặc giá và tồn kho.', {}, !cause.publicMessage,
+        cause.publicMessage ? cause.statusCode ?? 400 : 503), options.requestId, options.receivedAt);
+    } finally {
+      client?.release();
+    }
+    return true;
+  }
 
   if (url.pathname === '/api/retail/products' && req.method === 'GET') {
     const context = await authorize(req, res, options, options.PERMISSIONS.coreProductRead);

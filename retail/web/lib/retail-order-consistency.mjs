@@ -1,3 +1,5 @@
+import { currentRetailOrderVersion, splitRetailSavedVersion, matchRetailComboGroups, retailComboPayloadMatchesCart } from './retail-combo-cart.mjs';
+
 // One canonical comparison between an on-screen Retail cart and the Company's
 // saved version. Used at autosave completion, before checkout and before print.
 // No browser globals: regression tests execute these checks against real arrays.
@@ -31,6 +33,17 @@ export function checkoutLinesMatch(savedLines, cartLines, manualPrices = {}) {
     }
   }
   return true;
+}
+
+export function retailSavedCartMatches(order, cart, manualPrices = {}, fallbackLines = []) {
+  if (!Array.isArray(cart) || !cart.length) return false;
+  const version = currentRetailOrderVersion(order);
+  if (!version && order?.versions?.some(row => row.comboSnapshotInvalid || row.comboGroups?.length)) return false;
+  const split = splitRetailSavedVersion(version, fallbackLines);
+  if (!split || !matchRetailComboGroups(split.groups, cart)) return false;
+  const ordinary = cart.filter(line => !line.combo);
+  return split.groups.length > 0 && !ordinary.length && !split.looseLines.length
+    || checkoutLinesMatch(split.looseLines, ordinary, manualPrices);
 }
 
 export function projectedRetailDraftTotal(subtotal, discountMode, discountValue) {
@@ -84,6 +97,10 @@ export function sameSavedDraft(before, after) {
   const current = (order) => Array.isArray(order.versions)
     ? order.versions.find((item) => String(item.versionNumber) === String(order.currentVersionNumber))
     : null;
+  // Combo snapshots can have repeated variant IDs and immutable group IDs.
+  // Do not auto-rebase a combo write onto a different revision.
+  if (current(before)?.comboGroups?.length || current(after)?.comboGroups?.length
+    || current(before)?.comboSnapshotInvalid || current(after)?.comboSnapshotInvalid) return false;
   const previousLines = current(before)?.lines;
   const latestLines = current(after)?.lines;
   if (!Array.isArray(previousLines) || !Array.isArray(latestLines)
@@ -115,10 +132,13 @@ export function draftMatchesQueuedIntent(saved, snapshot, payload, savedLines) {
     || String(saved.collectionPolicy ?? '') !== String(snapshot.collectionPolicy ?? snapshot.policy)
     || String(saved.note ?? '').trim() !== String(snapshot.note ?? '').trim()
     || String(saved.documentDiscountReason ?? '').trim() !== String(snapshot.documentDiscountReason ?? '').trim()
-    || !checkoutLinesMatch(savedLines, snapshot.cart, snapshot.manualPrices)
-    || !payload || !Array.isArray(payload.lines) || payload.lines.length !== savedLines.length) return false;
+    || !retailSavedCartMatches(saved, snapshot.cart, snapshot.manualPrices, savedLines)
+    || !payload || !Array.isArray(payload.lines)
+    || !retailComboPayloadMatchesCart(payload, snapshot)) return false;
+  const split = splitRetailSavedVersion(currentRetailOrderVersion(saved), savedLines);
+  if (!split || payload.lines.length !== split.looseLines.length) return false;
 
-  const byVariant = new Map(savedLines.map((line) => [line.variantId, line]));
+  const byVariant = new Map(split.looseLines.map((line) => [line.variantId, line]));
   for (const expected of payload.lines) {
     const actual = byVariant.get(expected.variantId);
     if (!actual) return false;

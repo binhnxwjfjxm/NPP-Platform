@@ -9,7 +9,12 @@ import { startServer } from '../src/server.js';
 import { createSharedComboImageStorage, sharedComboImageKey } from '../src/storage/product-images.js';
 import { PERMISSIONS } from '../src/access/permissions.js';
 import * as service from '../src/services/product-combos.js';
+import * as retailCombos from '../src/services/retail-combos.js';
+import { getRetailOrderAvailability } from '../src/services/retail-catalog.js';
+import { comboLifecyclePreviewEnabled, retailComboConfirmationAllowed } from '../src/services/sales-order-combo-draft.js';
+import { ensureSystemSalesChannel } from '../src/db/repositories/system-sales-channel.js';
 import * as orders from '../src/services/sales-order.js';
+import { normalizeSalesOrderEntryPayload, getSalesOrderEntrySettings } from '../src/services/sales-order-entry.js';
 import * as pricing from '../src/services/pricing.js';
 import { executeInventoryPost } from '../src/services/inventory-ledger.js';
 import { upsertInventoryTrackingPolicy } from '../src/services/inventory-lots.js';
@@ -455,6 +460,144 @@ async function verifyComboDirectLifecycle({pool,config,f,draftCtx,transact,combo
 }
 
 
+// Checkout through the actual Retail principal and canonical pickup engine.
+async function verifyRetailComboCheckout({pool,config,f,draftCtx,transact,comboId,fullPayload}) {
+  const installationId=config.installationId;
+  const warehouseId=randomUUID(),locationId=randomUUID();
+  const branchId=(await pool.query('SELECT branch_id FROM shared.warehouses WHERE installation_id=$1 AND id=$2',[installationId,f.warehouseId])).rows[0].branch_id;
+  const savedD=process.env.NPP_COMBO_LOT_D_PREVIEW,savedCheckout=process.env.NPP_COMBO_LOT_D_CHECKOUT_PREVIEW;
+  const fresh=(receivedAt=START)=>({...draftCtx,sourceApp:'retail-web',roles:[],permissions:Object.values(PERMISSIONS),scopes:{...draftCtx.scopes,warehouseIds:[warehouseId]},requestId:'combo-retail-checkout-'+randomUUID(),receivedAt});
+  const key=name=>'combo-retail-'+name+'-'+randomUUID();
+  const check=async action=>{const result=await transact(action);assert.equal(result.ok,true,JSON.stringify(result));return result;};
+  try {
+    process.env.NPP_COMBO_LOT_D_PREVIEW='true';
+    process.env.NPP_COMBO_LOT_D_CHECKOUT_PREVIEW='false';
+    await pool.query("INSERT INTO shared.warehouses (id,installation_id,branch_id,code,name,warehouse_type,location_management_mode,is_active,created_by,updated_by) VALUES ($1,$2,$3,'WH-RETAIL-COMBO','Kho thử combo Bán Lẻ','main','MANAGED',true,$4,$4)",[warehouseId,installationId,branchId,ACTOR]);
+    await pool.query("INSERT INTO shared.warehouse_locations (id,installation_id,warehouse_id,code,name,location_type,is_active,created_by,updated_by) VALUES ($1,$2,$3,'LOC','Kệ thử','storage',true,$4,$4)",[locationId,installationId,warehouseId,ACTOR]);
+    const channel=await ensureSystemSalesChannel(pool,{installationId,code:'RETAIL',name:'Retail',description:'Kiểm thử',actorId:ACTOR});
+    assert.equal(channel.is_active,true);
+    const opening=async lines=>{
+      const result=await executeInventoryPost({adapter:pool,requestContext:fresh(),idempotencyKey:key('opening'),payload:{
+        movementType:'OPENING_BALANCE',sourceDomain:'INVENTORY',sourceDocumentType:'OPENING_BALANCE_IMPORT',sourceDocumentId:key('stock'),documentDate:'2026-12-05',
+        lines:lines.map(([sourceVariantId,sourceQuantity,unitCost])=>({warehouseId,locationId,sourceVariantId,sourceQuantity,direction:'IN',metadata:{unitCost,currencyCode:'VND'}})),
+      }});
+      assert.equal(result.ok,true,JSON.stringify(result));
+    };
+    // 65 units in combo + 12 in loose carton = 77. Each independent
+    // preview is sufficient at 76; the whole-order check must be short.
+    await opening([[f.base,'76','1000'],[f.tea,'2','2000']]);
+    const quote=await retailCombos.previewRetailCombo(pool,{requestContext:fresh(),comboId,payload:{warehouseId,bundleCount:'1',customerId:f.customer}});
+    assert.equal(quote.ok,true,JSON.stringify(quote));
+    assert.equal(quote.preview.sufficientStock,true);
+    const {salesChannelId:_channel,...input}=fullPayload;
+    const created=await check(async client=>{
+      const normalized=await normalizeSalesOrderEntryPayload(client,{requestContext:fresh(),payload:{...input,warehouseId,comboGroups:[{comboId,bundleCount:'1',expectedFingerprint:quote.preview.fingerprint}]}});
+      assert.equal(normalized.ok,true,JSON.stringify(normalized));
+      assert.equal(normalized.payload.salesChannelId,channel.id);
+      return orders.createSalesOrder(client,{requestContext:fresh(),payload:normalized.payload});
+    });
+    const orderId=created.salesOrder.id;
+    const draft=created.salesOrder.versions.find(v=>v.status==='draft');
+    const expected=Number(quote.preview.totals.total)+420000;
+    assert.equal(Number(draft.total),expected);
+    assert.equal(draft.lines.length,4);
+    const read=async()=> (await check(client=>orders.getSalesOrder(client,{requestContext:fresh(END),id:orderId}))).salesOrder;
+    const stockHint=async status=>{
+      const result=await check(client=>getRetailOrderAvailability(client,{requestContext:fresh(),salesOrderId:orderId}));
+      const current=await read();
+      assert.deepEqual(new Set(result.availability.map(row=>row.salesOrderLineId)),new Set(draft.lines.map(row=>row.id)));
+      assert.ok(result.availability.every(row=>row.comboCheckoutStock?.status===status && row.comboCheckoutStock.revision===String(current.revision)));
+    };
+    const confirm=async()=>{
+      const current=await read();
+      return transact(client=>orders.confirmSalesOrder(client,{requestContext:fresh(END),id:orderId,expectedRevision:current.revision,idempotencyKey:key('confirm')}));
+    };
+    await stockHint('SHORTAGE');
+    const advertised=async requestContext=>{
+      const result=await getSalesOrderEntrySettings(pool,{requestContext});
+      assert.equal(result.ok,true,JSON.stringify(result));
+      return result.settings.comboCheckoutPreviewEnabled === true;
+    };
+    assert.equal(comboLifecyclePreviewEnabled(fresh()),false);
+    assert.equal(await advertised(fresh()),false);
+    assert.equal((await confirm()).code,'COMBO_CONFIRM_LOCKED');
+    process.env.NPP_COMBO_LOT_D_CHECKOUT_PREVIEW='true';
+    assert.equal(comboLifecyclePreviewEnabled(fresh()),true);
+    assert.equal(await advertised(fresh()),true);
+    assert.equal(await advertised({...fresh(),sourceApp:'npp-operations-web'}),false);
+    assert.equal(await advertised({...fresh(),permissions:fresh().permissions.filter(p=>p!==PERMISSIONS.coreSalesOrderConfirm)}),false);
+    const lotC=process.env.NPP_COMBO_LOT_C_PREVIEW;
+    try {
+      delete process.env.NPP_COMBO_LOT_C_PREVIEW;
+      assert.equal(comboLifecyclePreviewEnabled(fresh()),false);
+      assert.equal(await advertised(fresh()),false);
+    } finally {
+      if(lotC===undefined)delete process.env.NPP_COMBO_LOT_C_PREVIEW;
+      else process.env.NPP_COMBO_LOT_C_PREVIEW=lotC;
+    }
+    assert.equal(comboLifecyclePreviewEnabled({...fresh(),permissions:[]}),false);
+    assert.equal(comboLifecyclePreviewEnabled({...fresh(),sourceApp:'mcp-web'}),false);
+    assert.equal(await retailComboConfirmationAllowed(pool,fresh(),{delivery_mode:'PICKUP',sales_channel_id:f.channel}),false);
+    assert.equal(await retailComboConfirmationAllowed(pool,fresh(),{delivery_mode:'DELIVERY',sales_channel_id:channel.id}),false);
+    await pool.query('UPDATE shared.sales_order_settings SET allow_backorder=false WHERE installation_id=$1',[installationId]);
+    const insufficient=await confirm();
+    assert.equal(insufficient.code,'SALES_ORDER_INSUFFICIENT_STOCK',JSON.stringify(insufficient));
+    const afterDenied=await read();
+    assert.equal(afterDenied.status,'draft');
+    assert.equal(afterDenied.number,null);
+    const holds=await pool.query("SELECT id FROM sales.sales_order_fulfillment_demands WHERE installation_id=$1 AND sales_order_id=$2 AND state='ACTIVE'",[installationId,orderId]);
+    assert.equal(holds.rowCount,0);
+    await opening([[f.base,'2','1000']]);
+    await stockHint('READY');
+    const confirmed=await confirm();
+    assert.equal(confirmed.ok,true,JSON.stringify(confirmed));
+    assert.equal(confirmed.salesOrder.status,'confirmed');
+    assert.equal(confirmed.salesOrder.fulfillmentStatus,'reserved');
+    const version=confirmed.salesOrder.versions.find(v=>v.status==='confirmed');
+    assert.equal(Number(version.total),expected);
+    assert.equal(version.comboGroups[0].fingerprint,draft.comboGroups[0].fingerprint);
+    assert.equal(version.comboGroups[0].groupId,draft.comboGroups[0].groupId);
+    assert.deepEqual(version.lines.map(row=>row.id),draft.lines.map(row=>row.id));
+    const issueKey=key('issue');
+    const issueInput={requestContext:fresh(END),id:orderId,expectedRevision:confirmed.salesOrder.revision,idempotencyKey:issueKey,mode:'PICKUP'};
+    const issue=await check(client=>issueDirectSalesOrderStock(client,issueInput));
+    assert.equal(issue.salesOrder.fulfillmentStatus,'issued');
+    const movement=(await pool.query('SELECT id,base_variant_id,base_quantity_delta,metadata FROM inventory.inventory_movement_lines WHERE installation_id=$1 AND movement_id=$2',[installationId,issue.movementId])).rows;
+    assert.deepEqual(new Set(movement.map(row=>row.metadata.salesOrderLineId)),new Set(version.lines.map(row=>row.id)));
+    assert.equal(movement.filter(row=>row.base_variant_id===f.base).reduce((n,row)=>n-Number(row.base_quantity_delta),0),77);
+    assert.equal(movement.filter(row=>row.base_variant_id===f.tea).reduce((n,row)=>n-Number(row.base_quantity_delta),0),1);
+    const stock=async()=>Object.fromEntries((await pool.query('SELECT base_variant_id,sum(on_hand_quantity) AS quantity,sum(reserved_quantity) AS reserved FROM inventory.inventory_balances WHERE installation_id=$1 AND warehouse_id=$2 GROUP BY base_variant_id',[installationId,warehouseId])).rows.map(row=>[row.base_variant_id,[Number(row.quantity),Number(row.reserved)]]));
+    assert.deepEqual(await stock(),{[f.base]:[1,0],[f.tea]:[1,0]});
+    await transact(client=>issueDirectSalesOrderStock(client,issueInput));
+    assert.deepEqual(await stock(),{[f.base]:[1,0],[f.tea]:[1,0]});
+    const completed=await check(client=>completeDirectSalesOrder(client,{requestContext:fresh(END),id:orderId,expectedRevision:issue.salesOrder.revision,mode:'PICKUP'}));
+    assert.equal(Number(completed.receivable.original_amount),expected);
+    const postings=(await pool.query('SELECT sales_order_line_id,line_amount FROM accounting.receivable_document_lines WHERE installation_id=$1 AND receivable_document_id=$2',[installationId,completed.receivable.id])).rows;
+    assert.deepEqual(new Set(postings.map(row=>row.sales_order_line_id)),new Set(version.lines.map(row=>row.id)));
+    assert.equal(postings.reduce((n,row)=>n+Number(row.line_amount),0),expected);
+    const closed=await read();
+    assert.equal(closed.status,'closed');
+    assert.equal(closed.versions.find(row=>row.status==='confirmed').comboGroups[0].groupId,draft.comboGroups[0].groupId);
+    const settle=(order,amount,settlementKey)=>transact(client=>settleDirectSalesOrder(client,{requestContext:fresh(END),id:orderId,expectedRevision:order.revision,idempotencyKey:settlementKey,mode:'PICKUP',payload:{paidAmount:String(amount),paymentMethod:'CASH'}}));
+    assert.equal((await settle(closed,expected+1,key('overpay'))).code,'PAYMENT_EXCEEDS_ORDER_TOTAL');
+    const paidKey=key('pay-part'),part=await settle(closed,1000000,paidKey);
+    assert.equal(part.ok,true,JSON.stringify(part));
+    const partlyPaid=await read();
+    assert.equal(partlyPaid.settlementStatus,'partially_paid');
+    await settle(closed,1000000,paidKey);
+    const remaining=async()=>Number((await pool.query('SELECT remaining_amount FROM accounting.receivable_documents WHERE installation_id=$1 AND id=$2',[installationId,completed.receivable.id])).rows[0].remaining_amount);
+    assert.equal(await remaining(),expected-1000000);
+    const final=await settle(partlyPaid,expected-1000000,key('pay-rest'));
+    assert.equal(final.ok,true,JSON.stringify(final));
+    assert.equal((await read()).settlementStatus,'paid');
+    assert.equal(await remaining(),0);
+    assert.deepEqual(await stock(),{[f.base]:[1,0],[f.tea]:[1,0]});
+  } finally {
+    if(savedD===undefined)delete process.env.NPP_COMBO_LOT_D_PREVIEW;else process.env.NPP_COMBO_LOT_D_PREVIEW=savedD;
+    if(savedCheckout===undefined)delete process.env.NPP_COMBO_LOT_D_CHECKOUT_PREVIEW;else process.env.NPP_COMBO_LOT_D_CHECKOUT_PREVIEW=savedCheckout;
+  }
+}
+
 /** Real trip dispatch, accepted delivery, driver custody, return and refund.
  * Dispatch/attempt/reconciliation use one deterministic business timeline.
  * Route mutations and the existing accounting services retain their own
@@ -887,6 +1030,160 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal((await quote(BEFORE)).code,'BASE_PRICE_NOT_FOUND');
       assert.equal((await quote(END)).code,'BASE_PRICE_NOT_FOUND');
     }
+    // Lot D read-only Retail preview: use the system channel and server clock,
+    // keep the representative identity out of the ordinary SKU catalog.
+    const savedLotD = process.env.NPP_COMBO_LOT_D_PREVIEW;
+    const retailClient = await pool.connect();
+    try {
+      await retailClient.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      const retailCtx = { ...context(installationId, [f.warehouseId]), sourceApp: 'retail-web' };
+      const args = { requestContext: retailCtx, comboId: ids[0], payload: {
+        warehouseId: f.warehouseId, bundleCount: '1', customerId: f.customer,
+      } };
+      process.env.NPP_COMBO_LOT_D_PREVIEW = 'false';
+      assert.equal((await retailCombos.previewRetailCombo(retailClient, args)).code, 'COMBO_PREVIEW_DISABLED');
+      process.env.NPP_COMBO_LOT_D_PREVIEW = 'true';
+      assert.equal((await retailCombos.previewRetailCombo(retailClient, {
+        ...args, requestContext: { ...retailCtx, sourceApp: 'npp-operations-web' },
+      })).code, 'COMBO_PREVIEW_DISABLED');
+      assert.equal((await retailCombos.searchRetailCombos(retailClient, {
+        requestContext: { ...retailCtx, permissions: [] },
+      })).code, 'FORBIDDEN');
+      const retailChannel = await ensureSystemSalesChannel(retailClient, {
+        installationId, code: 'RETAIL', name: 'Retail', description: 'Kiểm thử', actorId: ACTOR,
+      });
+      const scopedList = await pricing.createPriceList(retailClient, {
+        installationId, payload: { code: 'COMBO-D-RETAIL', name: 'Giá Retail', listType: 'CHANNEL', channelId: retailChannel.id }, createdBy: ACTOR,
+      });
+      assert.equal(scopedList.ok, true, JSON.stringify(scopedList));
+      const rule = await service.createComboPriceItem(retailClient, {
+        installationId, id: ids[0], actorId: ACTOR, payload: {
+          priceListId: scopedList.priceList.id, adjustmentType: 'FIXED_PRICE', amountMinor: '4050000',
+          effectiveFrom: START, effectiveTo: END,
+        },
+      });
+      assert.equal(rule.ok, true, JSON.stringify(rule));
+      const inactive = await service.createCombo(retailClient, {
+        installationId, actorId: ACTOR, payload: definition(f, 'COMBO1-OFF', { isActive: false }),
+      });
+      assert.equal(inactive.ok, true, JSON.stringify(inactive));
+      const found = await retailCombos.searchRetailCombos(retailClient, {
+        requestContext: retailCtx, search: 'BAR-COMBO1',
+      });
+      assert.equal(found.ok, true, JSON.stringify(found));
+      assert.deepEqual(found.combos.map(row => [row.kind, row.comboId]), [['COMBO', ids[0]]]);
+      assert.ok(found.combos.every(row => !Object.hasOwn(row, 'variantId') && !Object.hasOwn(row, 'installationId')));
+      const quote = await retailCombos.previewRetailCombo(retailClient, args);
+      assert.equal(quote.ok, true, JSON.stringify(quote));
+      assert.equal(quote.preview.channelId, retailChannel.id);
+      assert.equal(quote.preview.finalUnitPriceMinor, '4050000');
+      assert.equal(quote.preview.totals.total, '4050000');
+      assert.equal(quote.preview.availableBundles, '0');
+      const canonical = await service.previewCombo(retailClient, {
+        requestContext: retailCtx, id: ids[0], payload: { ...args.payload, channelId: retailChannel.id },
+      });
+      assert.equal(quote.preview.fingerprint, canonical.preview.fingerprint);
+      assert.equal((await retailCombos.previewRetailCombo(retailClient, {
+        ...args, payload: { ...args.payload, warehouseId: f.warehouse2Id },
+      })).code, 'WAREHOUSE_SCOPE_DENIED');
+      for (const extra of [{ channelId: f.channel }, { priceAt: DURING }, { amountMinor: '1' }, { customerGroupId: randomUUID() }]) {
+        assert.equal((await retailCombos.previewRetailCombo(retailClient, {
+          ...args, payload: { ...args.payload, ...extra },
+        })).code, 'INVALID_COMBO_PREVIEW');
+      }
+      assert.equal((await retailCombos.previewRetailCombo(retailClient, {
+        ...args, requestContext: { ...retailCtx, receivedAt: END },
+      })).code, 'BASE_PRICE_NOT_FOUND');
+      assert.equal((await retailCombos.previewRetailCombo(retailClient, {
+        ...args, comboId: inactive.combo.id,
+      })).code, 'COMBO_NOT_PRICEABLE');
+      const isolated = await retailCombos.searchRetailCombos(retailClient, {
+        requestContext: { ...retailCtx, installationId: installationId + '-other' }, search: 'COMBO1',
+      });
+      assert.deepEqual(isolated.combos, []);
+
+      // Save through the canonical entry normalizer and sales order service.
+      // This transaction is rolled back with the Retail-specific price fixture.
+      const retailOrderCtx = {
+        ...retailCtx, roles: [],
+        permissions: [...retailCtx.permissions, PERMISSIONS.coreSalesOrderRead,
+          PERMISSIONS.coreSalesOrderCreate, PERMISSIONS.coreSalesOrderUpdateDraft, PERMISSIONS.coreSalesOrderConfirm],
+      };
+      const selection = { comboId: ids[0], bundleCount: '1', expectedFingerprint: quote.preview.fingerprint };
+      const looseLine = { variantId: f.pack, quantity: '1', taxMode: 'INCLUSIVE', taxRate: '10' };
+      const draftInput = {
+        sourceType: 'MANUAL', customerMode: 'EXISTING', customerId: f.customer,
+        warehouseId: f.warehouseId, currency: 'VND', priceSelectionMode: 'STANDARD',
+        deliveryMode: 'PICKUP', collectionPolicy: 'PREPAID', lines: [looseLine], comboGroups: [selection],
+      };
+      const normalized = await normalizeSalesOrderEntryPayload(retailClient, { requestContext: retailOrderCtx, payload: draftInput });
+      assert.equal(normalized.ok, true, JSON.stringify(normalized));
+      assert.equal(normalized.payload.salesChannelId, retailChannel.id);
+      const create = (payload, requestContext = retailOrderCtx) =>
+        orders.createSalesOrder(retailClient, { requestContext, payload });
+      assert.equal((await create({ ...normalized.payload, salesChannelId: f.channel })).code, 'COMBO_RETAIL_CHANNEL_MISMATCH');
+      assert.equal((await create({ ...normalized.payload, comboGroups: [{ ...selection, amountMinor: '1' }] })).code, 'INVALID_COMBO_GROUP');
+      assert.equal((await create({ ...normalized.payload, comboGroups: [{ ...selection, expectedFingerprint: '0'.repeat(64) }] })).code, 'COMBO_PRICE_CHANGED');
+      process.env.NPP_COMBO_LOT_D_PREVIEW = 'false';
+      assert.equal((await create(normalized.payload)).code, 'COMBO_DRAFT_FORBIDDEN');
+      process.env.NPP_COMBO_LOT_D_PREVIEW = 'true';
+
+      const created = await create(normalized.payload);
+      assert.equal(created.ok, true, JSON.stringify(created));
+      const orderId = created.salesOrder.id;
+      const stored = created.salesOrder.versions.find(row => row.status === 'draft');
+      assert.equal(Number(stored.total), 4470000);
+      assert.equal(stored.comboGroups.length, 1);
+      assert.equal(stored.lines.length, 4);
+      assert.equal(new Set(stored.lines.map(row => row.id)).size, 4);
+      assert.equal(stored.lines.filter(row => row.variantId === f.pack).length, 2);
+      assert.equal(stored.comboGroups[0].fingerprint, quote.preview.fingerprint);
+      assert.equal(stored.comboGroups[0].basisTotalMinor, '4050000');
+      const group = stored.comboGroups[0];
+      const memberIds = new Set(group.components.map(row => row.lineId));
+      const ordinary = stored.lines.find(row => !memberIds.has(row.id));
+      assert.equal(ordinary.variantId, f.pack);
+      const read = await orders.getSalesOrder(retailClient, { requestContext: retailOrderCtx, id: orderId });
+      assert.equal(read.ok, true, JSON.stringify(read));
+      assert.deepEqual(read.salesOrder.versions.find(row => row.status === 'draft').comboGroups, stored.comboGroups);
+      const { comboGroups: _groups, ...oldEditorInput } = normalized.payload;
+      const update = (payload, requestContext = retailOrderCtx) =>
+        orders.updateSalesOrderDraft(retailClient, { requestContext, id: orderId, payload });
+      const unchanged = {
+        ...oldEditorInput, expectedRevision: stored.revision,
+        lines: [{ ...looseLine, sourceLineId: ordinary.id }],
+      };
+      assert.equal((await update(unchanged)).code, 'COMBO_GROUPS_REQUIRED');
+      const savedSelection = { ...selection, sourceGroupId: group.groupId };
+      assert.equal((await update({
+        ...unchanged, lines: [{ ...looseLine, sourceLineId: group.components[0].lineId }],
+        comboGroups: [savedSelection],
+      })).code, 'COMBO_COMPONENT_EDIT_FORBIDDEN');
+      const expiredCtx = { ...retailOrderCtx, receivedAt: END };
+      const preserved = await update({ ...unchanged, comboGroups: [savedSelection] }, expiredCtx);
+      assert.equal(preserved.ok, true, JSON.stringify(preserved));
+      const preservedVersion = preserved.salesOrder.versions.find(row => row.status === 'draft');
+      assert.equal(Number(preservedVersion.total), 4470000);
+      assert.equal(preservedVersion.comboGroups[0].groupId, group.groupId);
+      assert.equal(preservedVersion.comboGroups[0].fingerprint, group.fingerprint);
+      assert.equal((await update({
+        ...unchanged, expectedRevision: preservedVersion.revision,
+        lines: [{ ...looseLine, sourceLineId: preservedVersion.lines.find(row => row.lineNumber === 1).id }],
+        comboGroups: [{ ...savedSelection, bundleCount: '2' }],
+      }, expiredCtx)).code, 'BASE_PRICE_NOT_FOUND');
+      assert.equal((await orders.confirmSalesOrder(retailClient, {
+        requestContext: retailOrderCtx, id: orderId, idempotencyKey: 'combo-retail-confirm-' + randomUUID(),
+      })).code, 'COMBO_CONFIRM_LOCKED');
+      const persisted = await orders.getSalesOrder(retailClient, { requestContext: retailOrderCtx, id: orderId });
+      assert.equal(persisted.salesOrder.status, 'draft');
+      assert.equal(Number(persisted.salesOrder.versions.find(row => row.status === 'draft').total), 4470000);
+    } finally {
+      if (savedLotD === undefined) delete process.env.NPP_COMBO_LOT_D_PREVIEW;
+      else process.env.NPP_COMBO_LOT_D_PREVIEW = savedLotD;
+      await retailClient.query('ROLLBACK');
+      retailClient.release();
+    }
+
     // Lot B draft integration: all three configured price points, overlapping
     // physical SKU, independent groups, document discount and historic prices.
     let lotCOrderId;
@@ -1192,6 +1489,7 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal((await quote(f.warehouseId)).preview.availableBundles,'1');
       await verifyComboDirectLifecycle({pool,config,f,draftCtx,transact,comboId:id,fullPayload});
       await verifyComboTripLifecycle({pool,config,server,f,draftCtx,transact,fullPayload});
+      await verifyRetailComboCheckout({pool,config,f,draftCtx,transact,comboId:id,fullPayload});
     } finally {
       if(lotBFlag===undefined)delete process.env.NPP_COMBO_LOT_B_PREVIEW; else process.env.NPP_COMBO_LOT_B_PREVIEW=lotBFlag;
       if(lotCFlag===undefined)delete process.env.NPP_COMBO_LOT_C_PREVIEW; else process.env.NPP_COMBO_LOT_C_PREVIEW=lotCFlag;
