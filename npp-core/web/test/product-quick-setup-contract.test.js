@@ -10,7 +10,9 @@ test('product workspace exposes quick setup as a first-class tab on the existing
   const workspace = await source('../app/products/product-workspace.tsx');
   assert.match(workspace, /type Tab = 'products' \| 'quick' \| 'updates' \| 'categories' \| 'brands' \| 'units'/);
   assert.match(workspace, /data-testid="product-quick-setup-tab">Thiết lập nhanh<\/button>/);
-  assert.match(workspace, /<ProductQuickSetupWorkspace[\s\S]*products=\{products\}[\s\S]*categories=\{categories\}[\s\S]*brands=\{brands\}[\s\S]*units=\{initialUnits\}/);
+  assert.match(workspace, /<ProductQuickSetupWorkspace[\s\S]*products=\{products\}[\s\S]*categories=\{categories\}[\s\S]*brands=\{brands\}[\s\S]*units=\{units\}/);
+  assert.match(workspace, /const \[units, setUnits\] = useState\(initialUnits\)/);
+  assert.match(workspace, /<ProductUnitWorkspace[^>]*units=\{units\} onUnitsChanged=\{setUnits\}/);
 });
 
 test('quick setup reuses canonical product, unit, barcode, pricing, tracking-policy and inventory APIs', async () => {

@@ -60,7 +60,7 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
   const [selected, setSelected] = useState<ProductCombo | null>(null);
   const [form, setForm] = useState<Definition>(blankDefinition);
   const [componentTerm, setComponentTerm] = useState('');
-  const [componentSearch, setComponentSearch] = useState<{ term: string; rows: ComboComponentOption[]; loading: boolean; error: string }>({term:'',rows:[],loading:false,error:''});
+  const [componentSearch, setComponentSearch] = useState<{ term: string | null; rows: ComboComponentOption[]; loading: boolean; error: string }>({term:null,rows:[],loading:false,error:''});
   const [componentSearchOpen, setComponentSearchOpen] = useState(false);
   const [componentSearchAttempt, setComponentSearchAttempt] = useState(0);
   const [activeComponentIndex, setActiveComponentIndex] = useState(0);
@@ -79,7 +79,7 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
   const validUnits = units.filter(row => row.is_active && row.allows_fractional === false && ['COUNT','PACKAGE'].includes(row.unit_kind));
   const matchingOptions = componentSearch.term === componentTerm.trim() ? componentSearch.rows : [];
   const options = matchingOptions.filter(row => !form.components.some(item => item.variantId === row.variantId));
-  const showComponentSearch = componentSearchOpen && Boolean(componentTerm.trim()) && form.components.length < 50;
+  const showComponentSearch = componentSearchOpen && form.components.length < 50;
   const componentLoading = showComponentSearch && (componentSearch.term !== componentTerm.trim() || componentSearch.loading);
   const componentSearchError = componentSearch.term === componentTerm.trim() ? componentSearch.error : '';
   const canSave = Boolean((!catalogOnly || (!form.isActive && (!selected || selected.isActive === false))) && form.name.trim() && /^[A-Za-z0-9._-]{1,96}$/.test(form.sku.trim()) && form.unitId && form.taxBasis &&
@@ -105,7 +105,7 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
   function clearReference() { setReference({}); setReferenceAt(''); }
   function resetComponentSearch() {
     setComponentTerm(''); setComponentSearchOpen(false); setActiveComponentIndex(0);
-    setComponentSearch({term:'',rows:[],loading:false,error:''});
+    setComponentSearch({term:null,rows:[],loading:false,error:''});
   }
   function startCreate() {
     setSelected(null); setForm(blankDefinition()); resetComponentSearch(); clearReference(); setScreen('definition');
@@ -132,7 +132,7 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
   }
   useEffect(() => {
     const term=componentTerm.trim();
-    if (mode===null || screen!=='definition' || !componentSearchOpen || !term) return;
+    if (mode===null || screen!=='definition' || !showComponentSearch) return;
     const controller=new AbortController();
     setComponentSearch({term,rows:[],loading:true,error:''});
     setActiveComponentIndex(0);
@@ -145,10 +145,11 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
       }
     },COMPONENT_SEARCH_DELAY_MS);
     return ()=>{window.clearTimeout(timer);controller.abort();};
-  },[mode,screen,componentTerm,componentSearchOpen,componentSearchAttempt]);
+  },[mode,screen,componentTerm,showComponentSearch,componentSearchAttempt]);
+  const activeComponentId=options[activeComponentIndex]?.variantId;
   useEffect(()=>{
-    if (showComponentSearch && options.length) document.getElementById('combo-component-option-'+options[Math.min(activeComponentIndex,options.length-1)].variantId)?.scrollIntoView({block:'nearest'});
-  },[showComponentSearch,activeComponentIndex,options]);
+    if (showComponentSearch && activeComponentId) document.getElementById('combo-component-option-'+activeComponentId)?.scrollIntoView({block:'nearest'});
+  },[showComponentSearch,activeComponentId]);
   function addComponent(row: ComboComponentOption) {
     if (form.components.some(item => item.variantId === row.variantId) || form.components.length >= 50) return;
     setForm(current => current.components.some(item=>item.variantId===row.variantId)||current.components.length>=50
@@ -158,10 +159,13 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
     clearReference();
   }
   function handleComponentKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    // Composition shortcuts belong to the input method, not the picker.
+    // Prevent Escape from bubbling to the modal's window-level close handler.
+    if (event.nativeEvent.isComposing || event.keyCode===229) {event.stopPropagation();return;}
     if (event.key==='Escape' && showComponentSearch) {
       event.preventDefault(); event.stopPropagation(); setComponentSearchOpen(false);
     } else if (event.key==='ArrowDown' || event.key==='ArrowUp') {
-      if (!componentTerm.trim()) return;
+      if (form.components.length>=50) return;
       event.preventDefault();
       if (!showComponentSearch) {setComponentSearchOpen(true);setActiveComponentIndex(0);return;}
       setActiveComponentIndex(current=>Math.max(0,Math.min(options.length-1,current+(event.key==='ArrowDown'?1:-1))));
@@ -284,12 +288,12 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
         <fieldset disabled={busy} className={layout.section}><legend>Thành phần trong một bộ</legend>
           <div className={layout.componentSearch} onBlur={event=>{if (!event.currentTarget.contains(event.relatedTarget)) setComponentSearchOpen(false);}}>
             <label htmlFor="combo-component-input">Tìm mã hàng, tên hoặc mã vạch</label>
-            <input id="combo-component-input" ref={componentInputRef} type="search" role="combobox" aria-autocomplete="list" aria-expanded={showComponentSearch} aria-controls="combo-component-results"
+            <input id="combo-component-input" ref={componentInputRef} type="search" role="combobox" aria-autocomplete="list" aria-expanded={showComponentSearch} aria-controls={showComponentSearch ? "combo-component-results" : undefined}
               aria-activedescendant={showComponentSearch && options[activeComponentIndex] ? 'combo-component-option-'+options[activeComponentIndex].variantId : undefined}
               data-testid="combo-component-search" autoComplete="off" placeholder="Nhập để tìm hàng..." value={componentTerm} maxLength={256} disabled={form.components.length>=50}
-              onFocus={()=>setComponentSearchOpen(true)} onChange={event=>{setComponentTerm(event.target.value);setActiveComponentIndex(0);setComponentSearchOpen(true);setComponentSearch({term:'',rows:[],loading:false,error:''});}} onKeyDown={handleComponentKeyDown} />
+              onFocus={()=>setComponentSearchOpen(true)} onClick={()=>setComponentSearchOpen(true)} onChange={event=>{setComponentTerm(event.target.value);setActiveComponentIndex(0);setComponentSearchOpen(true);setComponentSearch({term:null,rows:[],loading:false,error:''});}} onKeyDown={handleComponentKeyDown} />
             {showComponentSearch ? <div className={layout.componentDropdown}>
-              {componentLoading ? <p role="status">Đang tìm hàng…</p> : componentSearchError ? <div role="alert">{componentSearchError} <button type="button" onClick={()=>setComponentSearchAttempt(value=>value+1)}>Thử lại</button></div> : !options.length ? <p role="status">{matchingOptions.length?'Các hàng phù hợp đã có trong combo.':'Không tìm thấy hàng phù hợp.'}</p> : null}
+              {componentLoading ? <p role="status">Đang tìm hàng…</p> : componentSearchError ? <div role="alert">{componentSearchError} <button type="button" onClick={()=>{componentInputRef.current?.focus();setComponentSearchAttempt(value=>value+1);}}>Thử lại</button></div> : !options.length ? <p role="status">{matchingOptions.length?'Các hàng phù hợp đã có trong combo.':'Không tìm thấy hàng phù hợp.'}</p> : null}
               <div id="combo-component-results" role="listbox" aria-label="Hàng hóa phù hợp" className={layout.options} aria-busy={componentLoading}>
                 {options.map((row,index)=><button key={row.variantId} id={'combo-component-option-'+row.variantId} type="button" role="option" aria-selected={index===activeComponentIndex} tabIndex={-1} onMouseDown={event=>event.preventDefault()} onClick={()=>addComponent(row)}><strong>{row.sku}</strong> — {row.name} ({row.unitName})</button>)}
               </div>

@@ -160,16 +160,33 @@ test('tạo combo từ SKU thực, xem giá tham chiếu, lưu giá nền và m�
   await modal.getByTestId('combo-unit').selectOption({label:comboUnitCode+' — Bộ combo '+suffix});
   await modal.getByTestId('combo-tax').selectOption('INCLUSIVE');
   const search=modal.getByTestId('combo-component-search');
+  const suggestions=modal.getByRole('listbox',{name:'Hàng hóa phù hợp'});
+  // Empty search still browses eligible components, without knowing a SKU.
+  await search.click();
+  await expect(suggestions.getByRole('option').first()).toBeVisible();
+  await search.press('Escape');
+  await expect(suggestions).toHaveCount(0);
+  await expect(modal).toBeVisible();
   await search.fill(sku);
   const option=modal.getByRole('option',{name:new RegExp('^'+sku+' — ')});
   await expect(option).toBeVisible();
+  // IME Enter/Escape must not choose a SKU or close the modal.
+  for (const key of ['Enter','Escape']) {
+    await search.dispatchEvent('keydown',{key,isComposing:true,bubbles:true});
+    await expect(search).toHaveValue(sku);
+    await expect(option).toBeVisible();
+    await expect(modal.getByRole('textbox',{name:'Số lượng '+sku,exact:true})).toHaveCount(0);
+  }
   await search.press('Enter');
   await expect(search).toHaveValue('');
   await search.fill(sku);
   await expect(modal.getByText('Các hàng phù hợp đã có trong combo.')).toBeVisible();
   await expect(option).toHaveCount(0);
   await search.fill('');
-  await expect(modal.getByRole('listbox',{name:'Hàng hóa phù hợp'})).toHaveCount(0);
+  await expect(suggestions).toBeVisible();
+  await expect(option).toHaveCount(0);
+  await search.press('Escape');
+  await expect(suggestions).toHaveCount(0);
   await modal.getByRole('textbox',{name:'Số lượng '+sku,exact:true}).fill('5');
   await modal.getByRole('button',{name:'Xem giá tham chiếu',exact:true}).click();
   await expect(modal.getByText(/Tổng tham chiếu: 50\.000/)).toBeVisible();
