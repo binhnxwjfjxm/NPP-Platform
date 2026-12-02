@@ -1,3 +1,5 @@
+import { sharedComboImageKey, PRODUCT_IMAGE_CONTENT_TYPE } from '../storage/product-images.js';
+import { STORAGE_ERROR_CODES } from '../storage/errors.js';
 import { lockComboCatalogWrites } from '../db/repositories/combo-catalog-lock.js';
 import { createHash, randomUUID } from 'node:crypto';
 import * as repo from '../db/repositories/product-combos.js';
@@ -109,7 +111,10 @@ async function prepareDefinition(client, installationId, id, payload, previous =
     return failure('INVALID_COMBO_IDENTITY', 'Tên, SKU hoặc mã vạch combo không hợp lệ; không đổi SKU đã tạo');
   }
   const isActive = Object.hasOwn(payload, 'isActive') ? payload.isActive : previous?.isActive ?? true;
-  const hasImage = Object.hasOwn(payload, 'hasImage') ? payload.hasImage : Boolean(previous?.imageKey);
+  const hasImage = Boolean(previous?.imageKey);
+  if (Object.hasOwn(payload, 'hasImage') && payload.hasImage !== hasImage) {
+    return failure('COMBO_IMAGE_UPLOAD_REQUIRED', 'Hãy tải lên hoặc xóa ảnh qua chức năng ảnh combo');
+  }
   const taxBasis = payload.taxBasis ?? previous?.taxBasis;
   if (typeof isActive !== 'boolean' || typeof hasImage !== 'boolean' || !['INCLUSIVE','EXCLUSIVE'].includes(taxBasis)) {
     return failure('INVALID_COMBO_CONFIGURATION', 'Cần xác định trạng thái và giá combo đã gồm hay chưa gồm thuế');
@@ -126,7 +131,7 @@ async function prepareDefinition(client, installationId, id, payload, previous =
   return { ok: true, data: {
     sku, name, barcode, taxBasis, isActive,
     unitId: unit.unit.id, unitCode: unit.unit.code, unitName: unit.unit.name,
-    imageKey: hasImage ? 'app-customer/combos/' + id + '.webp' : null,
+    imageKey: previous?.imageKey ?? null,
     components: components.components,
   } };
 }
@@ -332,4 +337,63 @@ export async function previewCombo(client, { requestContext, id, payload }) {
     components: snapshot.components.map(row=>({ ...row, referencePrice:withoutTime(row.referencePrice) })),
   })).digest('hex');
   return { ok:true, preview:{ ...snapshot, availableBundles:availability.availableBundles, sufficientStock:BigInt(availability.availableBundles)>=BigInt(bundleCount), fingerprint } };
+}
+
+// R2 is external to PostgreSQL. A verified object must exist before the image
+// reference is published; reconciliation reports discrepancies, never fake presence.
+function imageFailure() {
+  return Object.assign(new Error('COMBO_IMAGE_STORAGE_UNAVAILABLE'), {
+    code: 'COMBO_IMAGE_STORAGE_UNAVAILABLE', publicMessage: 'Chưa xác minh được ảnh trên kho R2. Hãy thử lại cùng thao tác.',
+    statusCode: 503, retryable: true,
+  });
+}
+async function comboImageHead(storage, id) {
+  try { return await storage.headImage({ comboId: id }); }
+  catch (error) {
+    if (error?.code === STORAGE_ERROR_CODES.objectNotFound) return null;
+    throw imageFailure();
+  }
+}
+export async function readComboImage(client, { installationId, id, storageFactory }) {
+  const found = await getCombo(client, { installationId, id });
+  if (!found.ok) return found;
+  const combo = found.combo;
+  try {
+    const storage = storageFactory();
+    const head = await comboImageHead(storage, combo.id);
+    const verified = head !== null && head.key === sharedComboImageKey(combo.id)
+      && head.contentType === PRODUCT_IMAGE_CONTENT_TYPE && Number.isInteger(head.size) && head.size > 0
+      && /^[0-9a-f]{64}$/.test(head.contentSha256 ?? '');
+    const state = combo.imageKey && verified ? 'present' : !combo.imageKey && !head ? 'absent' : 'inconsistent';
+    return { ok: true, image: { comboId: combo.id, revision: combo.revision, state,
+      imageUrl: state === 'present' ? storage.imageUrl(combo.id) + '?v=' + head.contentSha256 : null } };
+  } catch { throw imageFailure(); }
+}
+export async function updateComboImage(client, { installationId, id, expectedRevision, actorId, bytes, action, storageFactory }) {
+  if (!uuid(id)) return failure('COMBO_NOT_FOUND', 'Không tìm thấy combo');
+  await lockComboCatalogWrites(client, installationId);
+  const previous = mapCombo(await repo.getCombo(client, { installationId, id, forUpdate: true }));
+  if (!previous) return failure('COMBO_NOT_FOUND', 'Không tìm thấy combo');
+  if (!revisionMatches(expectedRevision, previous.revision)) return failure('COMBO_REVISION_CONFLICT', 'Combo đã được thay đổi, hãy tải lại');
+  const key = sharedComboImageKey(previous.id);
+  const digest = action === 'upload' ? createHash('sha256').update(bytes).digest('hex') : null;
+  try {
+    const storage = storageFactory();
+    storage.imageUrl(previous.id); // validate the existing public base before changing storage
+    if (action === 'upload') {
+      await storage.putImage({ comboId: previous.id, body: bytes });
+      const head = await comboImageHead(storage, previous.id);
+      if (!head || head.key !== key || head.size !== bytes.length || head.contentType !== PRODUCT_IMAGE_CONTENT_TYPE || head.contentSha256 !== digest) throw imageFailure();
+    } else {
+      await storage.deleteImage({ comboId: previous.id });
+      if (await comboImageHead(storage, previous.id)) throw imageFailure();
+    }
+  } catch { throw imageFailure(); }
+  // Keep the saved business definition, including inactive components, intact.
+  const revision = (BigInt(previous.revision) + 1n).toString();
+  const data = { ...previous, imageKey: action === 'upload' ? key : null };
+  await repo.insertRevision(client, { installationId, id, revision, data, actorId });
+  await repo.setCurrentRevision(client, { installationId, id, revision, barcode: data.barcode });
+  const saved = await getCombo(client, { installationId, id });
+  return { ...saved, beforeData: previous, imageDigest: digest };
 }

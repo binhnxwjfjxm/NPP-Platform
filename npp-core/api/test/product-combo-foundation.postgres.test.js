@@ -6,6 +6,7 @@ import { getPool, closePool } from '../src/db/pool.js';
 import { CORE_API_MIGRATIONS, runMigrations } from '../src/migrations/index.js';
 import { migrationVerifyWithAdapter } from '../src/migrations/cli.js';
 import { startServer } from '../src/server.js';
+import { createSharedComboImageStorage, sharedComboImageKey } from '../src/storage/product-images.js';
 import { PERMISSIONS } from '../src/access/permissions.js';
 import * as service from '../src/services/product-combos.js';
 import * as orders from '../src/services/sales-order.js';
@@ -73,7 +74,33 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     const verified=await migrationVerifyWithAdapter(pool);
     assert.equal(verified.verified,true,verified.issues.join(', '));
     const f=await seed(pool,installationId);
-    server=await startServer({config});
+    // Use the actual storage adapter with an isolated in-memory S3 transport.
+    // No credential, bucket, or network connection from production is used.
+    const objects=new Map();
+    const imageCalls=[];
+    let corruptHead=false;
+    const storage=createSharedComboImageStorage({
+      r2Enabled:true,r2Endpoint:'https://r2.test.invalid',r2Region:'auto',r2Bucket:'combo-test',
+      r2AccessKeyId:'test-only',r2SecretAccessKey:'test-only',r2PresignedUrlMaxSeconds:300,
+      r2MaxObjectBytes:4*1024*1024,r2PublicBaseUrl:'https://assets.test.invalid',
+    },{client:{async send(command){
+      const {Key,Body,ContentType,Metadata}=command.input;
+      const kind=command.constructor.name;
+      imageCalls.push({kind,key:Key});
+      assert.equal(command.input.Bucket,'combo-test');
+      if(kind==='PutObjectCommand'){
+        objects.set(Key,{Body:Buffer.from(Body),ContentType,Metadata});return {};
+      }
+      if(kind==='DeleteObjectCommand'){objects.delete(Key);return {};}
+      if(kind==='HeadObjectCommand'){
+        const object=objects.get(Key);
+        if(!object)throw Object.assign(new Error('NotFound'),{name:'NotFound',$metadata:{httpStatusCode:404}});
+        return {ContentLength:object.Body.length,ContentType:object.ContentType,
+          Metadata:corruptHead?{sha256:'0'.repeat(64)}:object.Metadata};
+      }
+      throw new Error('Unexpected storage operation '+kind);
+    }}});
+    server=await startServer({config,comboImageStorageFactory:()=>storage});
     const root='http://127.0.0.1:'+server.address().port+'/api/products/combos';
     async function request(path,method='GET',body,key='combo-'+randomUUID(),authenticated=true){
       const headers={'Content-Type':'application/json'};
@@ -357,6 +384,78 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     assert.equal(enabled.json.data.isActive,true);
     const audit=await pool.query("SELECT action, count(*)::int n FROM shared.core_audit_records WHERE installation_id=$1 AND resource_type='product_combo' AND resource_id=$2 GROUP BY action",[installationId,id]);
     assert.deepEqual(Object.fromEntries(audit.rows.map(row=>[row.action,row.n])),{create:1,update:1,deactivate:1,activate:1}); // replay is not a new audit
+
+    // Image state is published only after actual object verification. Repeat a
+    // failed verification with the same request key and then replay success.
+    const imageFlag=process.env.NPP_COMBO_LOT_B_PREVIEW;
+    const webp=Buffer.from('UklGRjYAAABXRUJQVlA4ICoAAACQAQCdASoCAAIAAUAmJaACdLoAA5gA/vDEC/8pX7svSTqy/zs9lsayAAA=','base64');
+    const imagePath='/'+id+'/image';
+    const imageKey=sharedComboImageKey(id);
+    async function imageRequest(method,revision=null,key=null,body=undefined,authenticated=true){
+      const headers={};
+      if(authenticated)headers.Authorization='Bearer '+config.backendApiToken;
+      if(key!==null)headers['Idempotency-Key']=key;
+      if(body!==undefined)headers['Content-Type']='image/webp';
+      const response=await fetch(root+imagePath+(revision===null?'':'?expectedRevision='+revision),
+        {method,headers,...(body===undefined?{}:{body})});
+      return {status:response.status,json:await response.json()};
+    }
+    try{
+      process.env.NPP_COMBO_LOT_B_PREVIEW='false';
+      assert.equal((await imageRequest('GET')).status,404);
+      process.env.NPP_COMBO_LOT_B_PREVIEW='true';
+      assert.equal((await imageRequest('GET',null,null,undefined,false)).status,401);
+      const emptyImage=await imageRequest('GET');
+      assert.equal(emptyImage.status,200,JSON.stringify(emptyImage.json));
+      assert.equal(emptyImage.json.data.state,'absent');
+      assert.equal(emptyImage.json.data.revision,'4');
+      assert.equal((await request('/'+id,'PATCH',{expectedRevision:'4',hasImage:true})).status,400);
+      assert.equal((await imageRequest('PUT','4',null,webp)).status,400);
+      assert.equal((await imageRequest('PUT','4','bad-image-'+randomUUID(),Buffer.from('not a webp'))).status,400);
+      assert.equal((await imageRequest('PUT','3','stale-image-'+randomUUID(),webp)).status,409);
+      assert.equal(imageCalls.filter(row=>row.kind==='PutObjectCommand').length,0);
+      const uploadKey='upload-'+randomUUID();
+      corruptHead=true;
+      const unverified=await imageRequest('PUT','4',uploadKey,webp);
+      assert.equal(unverified.status,503,JSON.stringify(unverified.json));
+      corruptHead=false;
+      const partial=await imageRequest('GET');
+      assert.equal(partial.json.data.state,'inconsistent');
+      assert.equal(partial.json.data.revision,'4');
+      const uploaded=await imageRequest('PUT','4',uploadKey,webp);
+      assert.equal(uploaded.status,200,JSON.stringify(uploaded.json));
+      assert.equal(uploaded.json.data.revision,'5');
+      assert.equal(uploaded.json.data.imageKey,imageKey);
+      assert.deepEqual(objects.get(imageKey).Body,webp);
+      assert.deepEqual(uploaded.json.data.components,enabled.json.data.components);
+      const beforeReplay=imageCalls.length;
+      const replay=await imageRequest('PUT','4',uploadKey,webp);
+      assert.equal(replay.status,200,JSON.stringify(replay.json));
+      assert.equal(replay.json.data.revision,'5');
+      assert.equal(imageCalls.length,beforeReplay);
+      const image=await imageRequest('GET');
+      assert.equal(image.json.data.state,'present');
+      assert.equal(image.json.data.imageUrl,'https://assets.test.invalid/'+imageKey+'?v='+objects.get(imageKey).Metadata.sha256);
+      const renamed=await request('/'+id,'PATCH',{expectedRevision:'5',name:'Combo giữ ảnh'});
+      assert.equal(renamed.status,200,JSON.stringify(renamed.json));
+      assert.equal(renamed.json.data.imageKey,imageKey);
+      const deleteKey='delete-image-'+randomUUID();
+      const deleted=await imageRequest('DELETE','6',deleteKey);
+      assert.equal(deleted.status,200,JSON.stringify(deleted.json));
+      assert.equal(deleted.json.data.revision,'7');
+      assert.equal(deleted.json.data.imageKey,null);
+      assert.equal(objects.has(imageKey),false);
+      const beforeDeleteReplay=imageCalls.length;
+      assert.equal((await imageRequest('DELETE','6',deleteKey)).json.data.revision,'7');
+      assert.equal(imageCalls.length,beforeDeleteReplay);
+      assert.equal((await imageRequest('GET')).json.data.state,'absent');
+      assert.ok(imageCalls.every(row=>row.key===imageKey));
+      const imageAudit=await pool.query("SELECT action,count(*)::int n FROM shared.core_audit_records WHERE installation_id=$1 AND resource_type='product_combo_image' AND resource_id=$2 GROUP BY action",[installationId,id]);
+      assert.deepEqual(Object.fromEntries(imageAudit.rows.map(row=>[row.action,row.n])),{update:1,delete:1});
+    }finally{
+      if(imageFlag===undefined)delete process.env.NPP_COMBO_LOT_B_PREVIEW;
+      else process.env.NPP_COMBO_LOT_B_PREVIEW=imageFlag;
+    }
   }finally{
     if(server)await new Promise((resolve,reject)=>server.close(e=>e?reject(e):resolve()));
     await closePool();

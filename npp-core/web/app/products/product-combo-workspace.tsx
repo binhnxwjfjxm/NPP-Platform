@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createIdempotencyKey } from '@npp/contracts';
 import Modal from '../components/modal';
+import ProductComboImageControl from './product-combo-image-control';
 import type { UnitOfMeasure } from '../../lib/product-types';
 import type { PriceAdjustmentType, PriceList, PricingResolution } from '../../lib/pricing-types';
 import type { ComboComponent, ComboComponentOption, ComboPriceItem, ProductCombo } from '../../lib/product-combo-types';
@@ -232,6 +233,8 @@ export default function ProductComboWorkspace({ mode, units, onClose }: {
             <label>Trạng thái<select value={form.isActive?'active':'inactive'} onChange={event=>setForm(current=>({...current,isActive:event.target.value==='active'}))}><option value="inactive">Ngừng kinh doanh</option><option value="active">Đang kinh doanh</option></select></label>
           </div>
         </fieldset>
+        <ProductComboImageControl key={selected?.id ?? 'new'} combo={selected} busy={busy} run={run}
+          onSaved={combo=>{setSelected(combo);setRows(current=>current.map(row=>row.id===combo.id?combo:row));setNotice('Đã cập nhật ảnh combo');}} />
         <fieldset disabled={busy} className={layout.section}><legend>Thành phần trong một bộ</legend>
           <form className={layout.actions} onSubmit={event=>{event.preventDefault();void run(loadOptions);}}><label>Tìm mã hàng, tên hoặc mã vạch<input type="search" data-testid="combo-component-search" value={componentTerm} maxLength={256} onChange={event=>{setComponentTerm(event.target.value);setOptions([]);setSearchedComponents(false);}} /></label><button type="submit" className={styles.secondaryButton}>Tìm hàng</button></form>
           {searchedComponents && options.length===0?<p>Không tìm thấy hàng phù hợp.</p>:null}

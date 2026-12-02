@@ -175,6 +175,10 @@ test('tạo combo từ SKU thực, xem giá tham chiếu, lưu giá nền và m�
   expect(creationKeys).toHaveLength(2);
   expect(creationKeys[0]).toMatch(/^[A-Za-z0-9._-]+$/);
   expect(creationKeys[1]).toBe(creationKeys[0]);
+  // Browser CI intentionally has R2 disabled. Do not claim an image exists
+  // or enable upload when the real backend cannot verify the bucket.
+  await expect(modal.getByTestId('combo-image-status')).toContainText('Kho ảnh R2 chưa sẵn sàng');
+  await expect(modal.getByTestId('combo-image-file')).toBeDisabled();
   await modal.getByRole('button',{name:'Chính sách giá',exact:true}).click();
   await modal.getByTestId('combo-price-list').selectOption(list.id);
   await modal.getByTestId('combo-price-value').fill('4190000');
@@ -217,4 +221,7 @@ test('không mở combo trên frontend chưa bật môi trường thử nghiệm
   const response = await request.get('http://127.0.0.1:3005/api/products/combos');
   expect(response.status()).toBe(404);
   expect((await response.json()).error.code).toBe('COMBO_PREVIEW_DISABLED');
+  const imageResponse=await request.get('http://127.0.0.1:3005/api/products/combo-images?comboId=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+  expect(imageResponse.status()).toBe(404);
+  expect((await imageResponse.json()).error.code).toBe('COMBO_PREVIEW_DISABLED');
 });

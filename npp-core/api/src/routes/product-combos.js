@@ -3,8 +3,11 @@ import { sendJson, sendSuccess, sendError } from '../http-utils.js';
 import { readJsonBody, normalizeIdempotencyKey } from '../idempotency.js';
 import { buildAuditRecord, insertAuditRecord, withAuditOutboxTransaction } from '../audit-outbox.js';
 import * as service from '../services/product-combos.js';
+import { readComboImageUpload, comboImagePreviewEnabled, comboImageStorageFactory, COMBO_IMAGE_MAX_BYTES } from './product-combo-image-input.js';
+import { createHash } from 'node:crypto';
 
 function statusFor(code) {
+  if (code === 'COMBO_IMAGE_STORAGE_UNAVAILABLE') return 503;
   if (code === 'WAREHOUSE_SCOPE_DENIED' || code === 'FORBIDDEN') return 403;
   if (code.endsWith('_NOT_FOUND')) return 404;
   if (code.includes('CONFLICT') || code.includes('DUPLICATE')) return 409;
@@ -32,7 +35,7 @@ async function readOnly(pool, fn) {
   } finally { client.release(); }
 }
 
-async function mutate(req,res,options,context,pathname,payload,fn,entityKey,status) {
+async function mutate(req,res,options,context,pathname,payload,fn,entityKey,status,imageAction = null) {
   if (req.headers['idempotency-key'] == null) return sendFailure(res,options,{code:'MISSING_IDEMPOTENCY_KEY',message:'Cần mã yêu cầu để lưu combo'});
   try { normalizeIdempotencyKey(req.headers['idempotency-key']); }
   catch (e) { return sendFailure(res,options,{code:e.code??'INVALID_IDEMPOTENCY_KEY',message:'Cần mã yêu cầu hợp lệ để lưu combo'}); }
@@ -46,14 +49,15 @@ async function mutate(req,res,options,context,pathname,payload,fn,entityKey,stat
         if (!result.ok) return {failed:result};
         const entity=result[entityKey];
         const before=result.beforeData;
-        const action=status===201?'create'
+        const action=imageAction ?? (status===201?'create'
           : typeof before?.isActive==='boolean' && before.isActive!==entity.isActive
             ? (entity.isActive?'activate':'deactivate')
-            : 'update';
+            : 'update');
         await insertAuditRecord(client,buildAuditRecord({
           requestContext:context,action,
-          resourceType:entityKey==='combo'?'product_combo':'product_combo_price_item',
+          resourceType:imageAction?'product_combo_image':entityKey==='combo'?'product_combo':'product_combo_price_item',
           resourceId:entity.id,beforeData:result.beforeData??null,afterData:entity,
+          ...(imageAction ? { metadata: { contentSha256: result.imageDigest, source:'shared_r2_combo_image' } } : {}),
         }));
         return {entity};
         }});
@@ -80,7 +84,7 @@ export async function handleProductComboRoutes(req,res,options) {
   const path=url.pathname;
   if (path!=='/api/products/combos' && !path.startsWith('/api/products/combos/')) return false;
   res.setHeader('Cache-Control','no-store');
-  const match=path.match(/^\/api\/products\/combos(?:\/([^/]+)(?:\/(preview|prices)(?:\/([^/]+))?)?)?$/);
+  const match=path.match(/^\/api\/products\/combos(?:\/([^/]+)(?:\/(preview|prices|image)(?:\/([^/]+))?)?)?$/);
   const method=String(req.method??'GET').toUpperCase();
   const auth=options.authenticate(req,options.config);
   if(!auth.ok){
@@ -92,6 +96,7 @@ export async function handleProductComboRoutes(req,res,options) {
   const componentSearch=id==='components' && !sub;
   const valid=match && (!componentSearch || method==='GET') && ((!id&&['GET','POST'].includes(method)) || (id&&!sub&&['GET','PATCH'].includes(method)) ||
     (id&&sub==='preview'&&!itemId&&method==='POST') ||
+    (id&&sub==='image'&&!itemId&&['GET','PUT','DELETE'].includes(method)) ||
     (id&&sub==='prices'&&((!itemId&&['GET','POST'].includes(method))||(itemId&&method==='PATCH'))));
   if(!valid){sendError(res,error('METHOD_NOT_ALLOWED','Phương thức không được hỗ trợ',405),options.requestId,options.receivedAt);return true;}
   const read=method==='GET'||sub==='preview';
@@ -102,6 +107,28 @@ export async function handleProductComboRoutes(req,res,options) {
     sendFailure(res,options,{code:'FORBIDDEN',message:'Không có quyền thao tác combo'});return true;
   }
   const base={installationId:context.installationId,id,actorId:context.actorId};
+  if(sub==='image') {
+    if (!comboImagePreviewEnabled(options.config, context)) { sendError(res,error('COMBO_PREVIEW_DISABLED','Chức năng ảnh combo chưa được mở',404),options.requestId,options.receivedAt);return true; }
+    const storageFactory=comboImageStorageFactory(options);
+    try {
+      if(method==='GET') {
+        const result=await readOnly(options.getPool(),client=>service.readComboImage(client,{...base,storageFactory}));
+        if(!result.ok)sendFailure(res,options,result);else sendSuccess(res,result.image,options.requestId,options.receivedAt);
+      } else {
+        const expectedRevision=url.searchParams.get('expectedRevision');
+        if(!/^[1-9]\d{0,18}$/.test(expectedRevision??'')) {sendFailure(res,options,{code:'INVALID_COMBO_REVISION',message:'Cần phiên bản combo hợp lệ'});return true;}
+        let bytes=null;
+        if(method==='PUT') {
+          try { bytes=await readComboImageUpload(req,Math.min(COMBO_IMAGE_MAX_BYTES,options.config.r2MaxObjectBytes||COMBO_IMAGE_MAX_BYTES)); }
+          catch(cause) {sendError(res,cause,options.requestId,options.receivedAt);return true;}
+        }
+        const action=method==='PUT'?'upload':'delete';
+        const fingerprint={expectedRevision,action,...(bytes?{byteSize:bytes.length,contentSha256:createHash('sha256').update(bytes).digest('hex')}: {})};
+        await mutate(req,res,options,context,path,fingerprint,client=>service.updateComboImage(client,{...base,expectedRevision,action,bytes,storageFactory}),'combo',200,action==='upload'?'update':'delete');
+      }
+    } catch {sendError(res,error('COMBO_IMAGE_STORAGE_UNAVAILABLE','Chưa xác minh được ảnh trên kho R2. Hãy thử lại cùng thao tác.',503,{},true),options.requestId,options.receivedAt);}
+    return true;
+  }
   let payload=null;
   if(method!=='GET'){
     try{payload=await readJsonBody(req);}
