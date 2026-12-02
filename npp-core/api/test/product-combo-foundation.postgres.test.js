@@ -414,6 +414,11 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal(sum(tea,'backordered_base_quantity'),0);
       assert.ok(held.every(row=>[f.pack,f.base,f.tea].includes(row.sales_variant_id)));
       assert.equal(confirmed.salesOrder.fulfillmentStatus,'partially_reserved');
+      assert.equal(confirmed.salesOrder.fulfillment,null);
+      const refreshed=await transact(client=>orders.getSalesOrder(client,{requestContext:expiredContext,id:lotCOrderId}));
+      assert.equal(refreshed.ok,true,JSON.stringify(refreshed));
+      assert.equal(refreshed.salesOrder.fulfillmentStatus,confirmed.salesOrder.fulfillmentStatus);
+      assert.equal(refreshed.salesOrder.fulfillment,null);
       const cancel=await transact(client=>orders.cancelSalesOrder(client,{
         requestContext:expiredContext,id:lotCOrderId,idempotencyKey:'lot-c-cancel-'+randomUUID(),payload:{reason:'Kiểm thử hoàn trả giữ hàng'},
       }));

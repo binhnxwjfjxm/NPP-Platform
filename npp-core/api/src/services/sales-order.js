@@ -1289,7 +1289,9 @@ export async function confirmSalesOrder(client, {
     versionNumber: resolvedVersion,
   });
   if (!fulfillment.ok) return fulfillment;
-  return enrichResult(client, requestContext, result);
+  // Fulfillment updates the order header after legacy confirmation. Refresh
+  // it even when the caller cannot read the fulfillment detail projection.
+  return enrichResult(client, requestContext, await legacy.getSalesOrder(client, { requestContext, id }));
 }
 
 export async function cancelSalesOrder(client, input) {
