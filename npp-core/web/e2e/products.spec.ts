@@ -141,19 +141,35 @@ test('tạo combo từ SKU thực, xem giá tham chiếu, lưu giá nền và m�
   expect(referencePrice.status()).toBe(201);
 
   await page.goto('/products');
+  // Create the bundle unit after the product page has already loaded.
+  // Returning to the product tab must not require an F5.
+  const comboUnitCode='CBSET-'+suffix;
+  await page.getByTestId('units-tab').click();
+  await page.getByTestId('add-unit-button').click();
+  await page.getByTestId('unit-code-input').fill(comboUnitCode);
+  await page.getByTestId('unit-name-input').fill('Bộ combo '+suffix);
+  await page.getByTestId('save-unit-button').click();
+  await expect(page.getByTestId('unit-row-'+comboUnitCode)).toBeVisible();
+  await page.getByTestId('products-tab').click();
   await page.getByTestId('add-combo-button').click();
   const modal=page.getByTestId('combo-workspace');
   await expect(modal).toBeVisible();
   const comboCode='COMBO-'+suffix;
   await modal.getByTestId('combo-code').fill(comboCode);
   await modal.getByTestId('combo-name').fill('Combo thử '+suffix);
-  await modal.getByTestId('combo-unit').selectOption(unit.id);
+  await modal.getByTestId('combo-unit').selectOption({label:comboUnitCode+' — Bộ combo '+suffix});
   await modal.getByTestId('combo-tax').selectOption('INCLUSIVE');
-  await modal.getByTestId('combo-component-search').fill(sku);
-  await modal.getByRole('button',{name:'Tìm hàng',exact:true}).click();
-  const option=modal.getByRole('button',{name:new RegExp('^'+sku+' — ')});
-  await option.click();
-  await expect(option).toBeDisabled();
+  const search=modal.getByTestId('combo-component-search');
+  await search.fill(sku);
+  const option=modal.getByRole('option',{name:new RegExp('^'+sku+' — ')});
+  await expect(option).toBeVisible();
+  await search.press('Enter');
+  await expect(search).toHaveValue('');
+  await search.fill(sku);
+  await expect(modal.getByText('Các hàng phù hợp đã có trong combo.')).toBeVisible();
+  await expect(option).toHaveCount(0);
+  await search.fill('');
+  await expect(modal.getByRole('listbox',{name:'Hàng hóa phù hợp'})).toHaveCount(0);
   await modal.getByRole('textbox',{name:'Số lượng '+sku,exact:true}).fill('5');
   await modal.getByRole('button',{name:'Xem giá tham chiếu',exact:true}).click();
   await expect(modal.getByText(/Tổng tham chiếu: 50\.000/)).toBeVisible();

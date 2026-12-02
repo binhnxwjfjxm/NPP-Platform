@@ -20,7 +20,9 @@ test('product page renders one integrated workspace without detached sidebar com
   assert.match(workspace, /data-testid="product-updates-tab"/);
   assert.match(workspace, /data-testid="units-tab"/);
   assert.match(workspace, /data-testid=\{`manage-units-\$\{variant\.sku\}`\}/);
-  assert.match(workspace, /<ProductUnitWorkspace initialProducts=\{products\} initialUnits=\{initialUnits\} selection=\{unitSelection\}/);
+  assert.match(workspace, /<ProductUnitWorkspace initialProducts=\{products\} units=\{units\} onUnitsChanged=\{setUnits\} selection=\{unitSelection\}/);
+  assert.match(workspace, /<ProductComboWorkspace mode=\{comboMode\} units=\{units\}/);
+  assert.match(unitWorkspace, /<UnitCatalogPanel units=\{units\} onUnitsChanged=\{onUnitsChanged\}/);
   assert.match(workspace, /data-testid="add-product-button"/);
   assert.match(workspace, /data-testid="add-variant-button"/);
 

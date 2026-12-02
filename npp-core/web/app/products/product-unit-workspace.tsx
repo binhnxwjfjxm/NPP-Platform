@@ -24,16 +24,17 @@ async function requestJson<T>(url: string): Promise<T> {
 
 export default function ProductUnitWorkspace({
   initialProducts,
-  initialUnits,
+  units,
+  onUnitsChanged,
   selection = null,
 }: {
   initialProducts: Product[];
-  initialUnits: UnitOfMeasure[];
+  units: UnitOfMeasure[];
+  onUnitsChanged: (units: UnitOfMeasure[]) => void;
   selection?: UnitSelection | null;
 }) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(selection ? 'sku' : 'catalog');
   const [products, setProducts] = useState(initialProducts);
-  const [units, setUnits] = useState(initialUnits);
   const [productId, setProductId] = useState('');
   const [variants, setVariants] = useState<ProductVariant[]>([]);
   const [variantId, setVariantId] = useState('');
@@ -123,7 +124,7 @@ export default function ProductUnitWorkspace({
 
       {activeTab === 'catalog' ? (
         <div className={styles.unitPanel} data-testid="unit-catalog-view">
-          <UnitCatalogPanel units={units} onUnitsChanged={setUnits} />
+          <UnitCatalogPanel units={units} onUnitsChanged={onUnitsChanged} />
         </div>
       ) : null}
 
