@@ -6,8 +6,10 @@ import { getPool, closePool } from '../src/db/pool.js';
 import { CORE_API_MIGRATIONS, runMigrations } from '../src/migrations/index.js';
 import { migrationVerifyWithAdapter } from '../src/migrations/cli.js';
 import { startServer } from '../src/server.js';
+import { createSharedComboImageStorage, sharedComboImageKey } from '../src/storage/product-images.js';
 import { PERMISSIONS } from '../src/access/permissions.js';
 import * as service from '../src/services/product-combos.js';
+import * as orders from '../src/services/sales-order.js';
 import * as pricing from '../src/services/pricing.js';
 import { executeInventoryPost } from '../src/services/inventory-ledger.js';
 import { upsertInventoryTrackingPolicy } from '../src/services/inventory-lots.js';
@@ -72,7 +74,33 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     const verified=await migrationVerifyWithAdapter(pool);
     assert.equal(verified.verified,true,verified.issues.join(', '));
     const f=await seed(pool,installationId);
-    server=await startServer({config});
+    // Use the actual storage adapter with an isolated in-memory S3 transport.
+    // No credential, bucket, or network connection from production is used.
+    const objects=new Map();
+    const imageCalls=[];
+    let corruptHead=false;
+    const storage=createSharedComboImageStorage({
+      r2Enabled:true,r2Endpoint:'https://r2.test.invalid',r2Region:'auto',r2Bucket:'combo-test',
+      r2AccessKeyId:'test-only',r2SecretAccessKey:'test-only',r2PresignedUrlMaxSeconds:300,
+      r2MaxObjectBytes:4*1024*1024,r2PublicBaseUrl:'https://assets.test.invalid',
+    },{client:{async send(command){
+      const {Key,Body,ContentType,Metadata}=command.input;
+      const kind=command.constructor.name;
+      imageCalls.push({kind,key:Key});
+      assert.equal(command.input.Bucket,'combo-test');
+      if(kind==='PutObjectCommand'){
+        objects.set(Key,{Body:Buffer.from(Body),ContentType,Metadata});return {};
+      }
+      if(kind==='DeleteObjectCommand'){objects.delete(Key);return {};}
+      if(kind==='HeadObjectCommand'){
+        const object=objects.get(Key);
+        if(!object)throw Object.assign(new Error('NotFound'),{name:'NotFound',$metadata:{httpStatusCode:404}});
+        return {ContentLength:object.Body.length,ContentType:object.ContentType,
+          Metadata:corruptHead?{sha256:'0'.repeat(64)}:object.Metadata};
+      }
+      throw new Error('Unexpected storage operation '+kind);
+    }}});
+    server=await startServer({config,comboImageStorageFactory:()=>storage});
     const root='http://127.0.0.1:'+server.address().port+'/api/products/combos';
     async function request(path,method='GET',body,key='combo-'+randomUUID(),authenticated=true){
       const headers={'Content-Type':'application/json'};
@@ -119,6 +147,14 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     assert.deepEqual(crossedImports.map(row=>row.status),[201,201],JSON.stringify(crossedImports));
     const imported=await pool.query("SELECT count(*)::int n FROM shared.products WHERE installation_id=$1 AND code IN ('IMPORT-CROSS-A','IMPORT-CROSS-B')",[installationId]);
     assert.equal(imported.rows[0].n,2);
+    const componentSearch=await request('/components?limit=200','GET');
+    assert.equal(componentSearch.status,200,JSON.stringify(componentSearch.json));
+    const eligibleIds=componentSearch.json.data.map(row=>row.variantId);
+    for (const id of [f.pack,f.base,f.tea]) assert.ok(eligibleIds.includes(id));
+    assert.equal((await request('/components?limit=0','GET')).status,400);
+    const exactComponent=await request('/components?search=MILK-CT','GET');
+    assert.equal(exactComponent.status,200);
+    assert.deepEqual(exactComponent.json.data.map(row=>row.variantId),[f.pack]);
     const ids=[];
     for(const [i,price] of ['4190000','4290000','7090000'].entries()){
       const payload=definition(f,'COMBO'+(i+1)),key='create-'+randomUUID();
@@ -145,6 +181,84 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal((await quote(BEFORE)).code,'BASE_PRICE_NOT_FOUND');
       assert.equal((await quote(END)).code,'BASE_PRICE_NOT_FOUND');
     }
+    // Lot B draft integration: all three configured price points, overlapping
+    // physical SKU, independent groups, document discount and historic prices.
+    const previousPreviewFlag=process.env.NPP_COMBO_LOT_B_PREVIEW;
+    process.env.NPP_COMBO_LOT_B_PREVIEW='true';
+    const draftCtx={...context(installationId,[f.warehouseId,f.warehouse2Id]),sourceApp:'npp-operations-web',roles:['bootstrap'],
+      permissions:[...context(installationId,[]).permissions,PERMISSIONS.coreSalesOrderRead,PERMISSIONS.coreSalesOrderCreate,PERMISSIONS.coreSalesOrderUpdateDraft,PERMISSIONS.coreSalesOrderConfirm]};
+    const transact=async action=>{
+      const client=await pool.connect();
+      try{
+        await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+        const result=await action(client);
+        await client.query(result.ok?'COMMIT':'ROLLBACK');
+        return result;
+      }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
+    };
+    try {
+      const header={sourceType:'MANUAL',customerMode:'EXISTING',customerId:f.customer,warehouseId:f.warehouseId,
+        salesChannelId:f.channel,currency:'VND',priceSelectionMode:'STANDARD',deliveryMode:'PICKUP',collectionPolicy:'PREPAID'};
+      const getQuote=async(id,bundleCount,at=START)=>{
+        const result=await service.previewCombo(pool,{requestContext:draftCtx,id,payload:{warehouseId:f.warehouseId,channelId:f.channel,customerId:f.customer,bundleCount,priceAt:at}});
+        assert.equal(result.ok,true,JSON.stringify(result));
+        return {comboId:id,bundleCount,expectedFingerprint:result.preview.fingerprint};
+      };
+      const selections=await Promise.all(ids.map((comboId,i)=>getQuote(comboId,i===1?'2':'1')));
+      assert.equal((await getQuote(ids[0],'1',DURING)).expectedFingerprint,selections[0].expectedFingerprint);
+      const ordinary={variantId:f.pack,quantity:'1',taxMode:'INCLUSIVE',taxRate:'10'};
+      const payload={...header,lines:[ordinary],comboGroups:selections};
+      const denied=await transact(client=>orders.createSalesOrder(client,{requestContext:{...draftCtx,sourceApp:'retail-web',roles:[]},payload}));
+      assert.equal(denied.code,'COMBO_DRAFT_FORBIDDEN');
+      const forged=await transact(client=>orders.createSalesOrder(client,{requestContext:draftCtx,payload:{...payload,comboGroups:[{...selections[0],amountMinor:'1'}]}}));
+      assert.equal(forged.code,'INVALID_COMBO_GROUP');
+      const stale=await transact(client=>orders.createSalesOrder(client,{requestContext:draftCtx,payload:{...payload,comboGroups:[{...selections[0],expectedFingerprint:'0'.repeat(64)}]}}));
+      assert.equal(stale.code,'COMBO_PRICE_CHANGED');
+      const created=await transact(client=>orders.createSalesOrder(client,{requestContext:draftCtx,payload}));
+      assert.equal(created.ok,true,JSON.stringify(created));
+      const orderId=created.salesOrder.id;
+      const version=created.salesOrder.versions.find(row=>row.status==='draft');
+      assert.equal(version.lines.length,10);
+      assert.equal(new Set(version.lines.map(row=>row.id)).size,10);
+      assert.equal(version.lines.filter(row=>row.variantId===f.pack).length,4);
+      assert.equal(version.comboGroups.length,3);
+      assert.equal(new Set(version.comboGroups.map(row=>row.groupId)).size,3);
+      assert.deepEqual(version.comboGroups.map(row=>row.basisTotalMinor),['4190000','8580000','7090000']);
+      assert.equal(Number(version.total),20280000);
+      assert.ok(version.lines.every(row=>row.priceSource==='PRICE_ENGINE'));
+      const locked=await transact(client=>orders.confirmSalesOrder(client,{requestContext:draftCtx,id:orderId,idempotencyKey:'combo-confirm-'+randomUUID()}));
+      assert.equal(locked.code,'COMBO_CONFIRM_LOCKED');
+      const read=await orders.getSalesOrder(pool,{requestContext:draftCtx,id:orderId});
+      const stored=read.salesOrder.versions.find(row=>row.status==='draft');
+      assert.equal(Number(stored.total),20280000);
+      const saveGroups=stored.comboGroups.map(group=>({sourceGroupId:group.groupId,comboId:group.comboId,bundleCount:group.bundleCount,expectedFingerprint:group.fingerprint}));
+      const loose=stored.lines.find(row=>row.lineNumber===1);
+      const next={...header,expectedRevision:stored.revision,lines:[{...ordinary,sourceLineId:loose.id}]};
+      const oldEditor=await transact(client=>orders.updateSalesOrderDraft(client,{requestContext:draftCtx,id:orderId,payload:next}));
+      assert.equal(oldEditor.code,'COMBO_GROUPS_REQUIRED');
+      const member=stored.comboGroups[0].components[0];
+      const split=await transact(client=>orders.updateSalesOrderDraft(client,{requestContext:draftCtx,id:orderId,payload:{...next,lines:[{...ordinary,sourceLineId:member.lineId}],comboGroups:saveGroups}}));
+      assert.equal(split.code,'COMBO_COMPONENT_EDIT_FORBIDDEN');
+      const resizedSelection=await getQuote(ids[0],'2');
+      const resized=await transact(client=>orders.updateSalesOrderDraft(client,{requestContext:draftCtx,id:orderId,payload:{...next,comboGroups:[{...saveGroups[0],...resizedSelection},saveGroups[1]]}}));
+      assert.equal(resized.ok,true,JSON.stringify(resized));
+      const changed=resized.salesOrder.versions.find(row=>row.status==='draft');
+      assert.equal(changed.comboGroups.length,2);
+      assert.equal(changed.comboGroups[0].groupId,stored.comboGroups[0].groupId);
+      assert.equal(Number(changed.total),17380000);
+      const savedGroups=changed.comboGroups.map(group=>({sourceGroupId:group.groupId,comboId:group.comboId,bundleCount:group.bundleCount,expectedFingerprint:group.fingerprint}));
+      const changedLoose=changed.lines.find(row=>row.lineNumber===1);
+      const expiredContext={...draftCtx,receivedAt:END};
+      const preserved=await transact(client=>orders.updateSalesOrderDraft(client,{requestContext:expiredContext,id:orderId,payload:{...header,expectedRevision:changed.revision,
+        lines:[{...ordinary,sourceLineId:changedLoose.id}],comboGroups:savedGroups}}));
+      assert.equal(preserved.ok,true,JSON.stringify(preserved));
+      assert.equal(Number(preserved.salesOrder.versions.find(row=>row.status==='draft').total),17380000);
+      const demand=await pool.query("SELECT count(*)::int n FROM sales.sales_orders WHERE installation_id=$1 AND id=$2 AND status='confirmed'",[installationId,orderId]);
+      assert.equal(demand.rows[0].n,0);
+    } finally {
+      if(previousPreviewFlag===undefined)delete process.env.NPP_COMBO_LOT_B_PREVIEW;
+      else process.env.NPP_COMBO_LOT_B_PREVIEW=previousPreviewFlag;
+    }
     const id=ids[0];
     assert.equal((await service.getCombo(pool,{installationId:installationId+'-other',id})).code,'COMBO_NOT_FOUND');
     assert.equal((await pricing.resolvePrice(pool,{installationId,payload:{variantId:id,priceAt:START,quantity:'1'}})).code,'VARIANT_NOT_FOUND');
@@ -158,7 +272,7 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     const scopedList=await pricing.createPriceList(pool,{installationId,payload:{code:'CH-SPECIAL',name:'Giá riêng',listType:'CHANNEL',channelId:f.channel},createdBy:ACTOR});
     assert.equal(scopedList.ok,true,JSON.stringify(scopedList));
     const ruleCollection='/'+id+'/prices';
-    const ruleInput={priceListId:scopedList.priceList.id,adjustmentType:'FIXED_PRICE',amountMinor:'4100000',externalRuleCode:'COMBO-RULE-1'};
+    const ruleInput={priceListId:scopedList.priceList.id,adjustmentType:'FIXED_PRICE',amountMinor:'4100000',maxQuantity:'10',externalRuleCode:'COMBO-RULE-1'};
     for(const unsupported of [{sourceKind:'IMPORT'},{sourceKey:'IMPORT-KEY'},{comboId:ids[1]},{variantId:f.pack},{sourceMetadata:[]}]) {
       const rejected=await request(ruleCollection,'POST',{...ruleInput,...unsupported});
       assert.equal(rejected.status,400,JSON.stringify(rejected.json));
@@ -174,6 +288,13 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     const quote=(warehouseId,channelId=f.channel,bundleCount='1')=>service.previewCombo(pool,{requestContext:ctx,id,payload:{warehouseId,bundleCount,channelId,customerId:f.customer,priceAt:START}});
     const scopedQuote=await quote(f.warehouseId);
     assert.equal(scopedQuote.preview.basisTotalMinor,'4100000');
+    // Quantity bounds are inclusive, unlike the half-open effective time range.
+    const atMaximum=await quote(f.warehouseId,f.channel,'10');
+    assert.equal(atMaximum.ok,true,JSON.stringify(atMaximum));
+    assert.equal(atMaximum.preview.basisTotalMinor,'41000000');
+    const beyondMaximum=await quote(f.warehouseId,f.channel,'11');
+    assert.equal(beyondMaximum.ok,true,JSON.stringify(beyondMaximum));
+    assert.equal(beyondMaximum.preview.basisTotalMinor,'46090000');
     assert.ok(scopedQuote.preview.price.steps.some(step=>step.externalRuleCode==='COMBO-RULE-1'));
     assert.equal((await quote(f.warehouseId,f.channel2)).preview.basisTotalMinor,'4190000');
     const rulePath='/'+id+'/prices/'+scopedRule.json.data.id;
@@ -263,6 +384,90 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     assert.equal(enabled.json.data.isActive,true);
     const audit=await pool.query("SELECT action, count(*)::int n FROM shared.core_audit_records WHERE installation_id=$1 AND resource_type='product_combo' AND resource_id=$2 GROUP BY action",[installationId,id]);
     assert.deepEqual(Object.fromEntries(audit.rows.map(row=>[row.action,row.n])),{create:1,update:1,deactivate:1,activate:1}); // replay is not a new audit
+
+    // Image state is published only after actual object verification. Repeat a
+    // failed verification with the same request key and then replay success.
+    const imageFlag=process.env.NPP_COMBO_LOT_B_PREVIEW;
+    const webp=Buffer.from('UklGRjYAAABXRUJQVlA4ICoAAACQAQCdASoCAAIAAUAmJaACdLoAA5gA/vDEC/8pX7svSTqy/zs9lsayAAA=','base64');
+    const imagePath='/'+id+'/image';
+    const imageKey=sharedComboImageKey(id);
+    async function imageRequest(method,revision=null,key=null,body=undefined,authenticated=true){
+      const headers={};
+      if(authenticated)headers.Authorization='Bearer '+config.backendApiToken;
+      if(key!==null)headers['Idempotency-Key']=key;
+      if(body!==undefined)headers['Content-Type']='image/webp';
+      const response=await fetch(root+imagePath+(revision===null?'':'?expectedRevision='+revision),
+        {method,headers,...(body===undefined?{}:{body})});
+      return {status:response.status,json:await response.json()};
+    }
+    try{
+      process.env.NPP_COMBO_LOT_B_PREVIEW='false';
+      assert.equal((await imageRequest('GET')).status,404);
+      process.env.NPP_COMBO_LOT_B_PREVIEW='true';
+      assert.equal((await imageRequest('GET',null,null,undefined,false)).status,401);
+      const emptyImage=await imageRequest('GET');
+      assert.equal(emptyImage.status,200,JSON.stringify(emptyImage.json));
+      assert.equal(emptyImage.json.data.state,'absent');
+      assert.equal(emptyImage.json.data.revision,'4');
+      assert.equal((await request('/'+id,'PATCH',{expectedRevision:'4',hasImage:true})).status,400);
+      assert.equal((await imageRequest('PUT','4',null,webp)).status,400);
+      assert.equal((await imageRequest('PUT','4','bad-image-'+randomUUID(),Buffer.from('not a webp'))).status,400);
+      const headerOnly=Buffer.from(webp.subarray(0,30));
+      headerOnly.writeUInt32LE(headerOnly.length-8,4);
+      headerOnly.writeUInt32LE(10,16);
+      const oversized=Buffer.from('UklGRiQAAABXRUJQVlA4TBcAAAAvQAYAAAdQqHoUtP8BICH8P69G9D89AAA=','base64');
+      const losslessHeader=Buffer.from('UklGRh4AAABXRUJQVlA4TBEAAAAvAUAAAAdQqHoUtP+BiOh/AAA=','base64').subarray(0,26);
+      losslessHeader.writeUInt32LE(losslessHeader.length-8,4);
+      losslessHeader.writeUInt32LE(5,16);
+      for(const malformed of [headerOnly,losslessHeader,oversized]){
+        assert.equal((await imageRequest('PUT','4','malformed-image-'+randomUUID(),malformed)).status,400);
+        assert.equal(imageCalls.filter(row=>row.kind==='PutObjectCommand').length,0);
+        assert.equal((await imageRequest('GET')).json.data.revision,'4');
+      }
+      assert.equal((await imageRequest('PUT','3','stale-image-'+randomUUID(),webp)).status,409);
+      assert.equal(imageCalls.filter(row=>row.kind==='PutObjectCommand').length,0);
+      const uploadKey='upload-'+randomUUID();
+      corruptHead=true;
+      const unverified=await imageRequest('PUT','4',uploadKey,webp);
+      assert.equal(unverified.status,503,JSON.stringify(unverified.json));
+      corruptHead=false;
+      const partial=await imageRequest('GET');
+      assert.equal(partial.json.data.state,'inconsistent');
+      assert.equal(partial.json.data.revision,'4');
+      const uploaded=await imageRequest('PUT','4',uploadKey,webp);
+      assert.equal(uploaded.status,200,JSON.stringify(uploaded.json));
+      assert.equal(uploaded.json.data.revision,'5');
+      assert.equal(uploaded.json.data.imageKey,imageKey);
+      assert.deepEqual(objects.get(imageKey).Body,webp);
+      assert.deepEqual(uploaded.json.data.components,enabled.json.data.components);
+      const beforeReplay=imageCalls.length;
+      const replay=await imageRequest('PUT','4',uploadKey,webp);
+      assert.equal(replay.status,200,JSON.stringify(replay.json));
+      assert.equal(replay.json.data.revision,'5');
+      assert.equal(imageCalls.length,beforeReplay);
+      const image=await imageRequest('GET');
+      assert.equal(image.json.data.state,'present');
+      assert.equal(image.json.data.imageUrl,'https://assets.test.invalid/'+imageKey+'?v='+objects.get(imageKey).Metadata.sha256);
+      const renamed=await request('/'+id,'PATCH',{expectedRevision:'5',name:'Combo giữ ảnh'});
+      assert.equal(renamed.status,200,JSON.stringify(renamed.json));
+      assert.equal(renamed.json.data.imageKey,imageKey);
+      const deleteKey='delete-image-'+randomUUID();
+      const deleted=await imageRequest('DELETE','6',deleteKey);
+      assert.equal(deleted.status,200,JSON.stringify(deleted.json));
+      assert.equal(deleted.json.data.revision,'7');
+      assert.equal(deleted.json.data.imageKey,null);
+      assert.equal(objects.has(imageKey),false);
+      const beforeDeleteReplay=imageCalls.length;
+      assert.equal((await imageRequest('DELETE','6',deleteKey)).json.data.revision,'7');
+      assert.equal(imageCalls.length,beforeDeleteReplay);
+      assert.equal((await imageRequest('GET')).json.data.state,'absent');
+      assert.ok(imageCalls.every(row=>row.key===imageKey));
+      const imageAudit=await pool.query("SELECT action,count(*)::int n FROM shared.core_audit_records WHERE installation_id=$1 AND resource_type='product_combo_image' AND resource_id=$2 GROUP BY action",[installationId,id]);
+      assert.deepEqual(Object.fromEntries(imageAudit.rows.map(row=>[row.action,row.n])),{update:1,delete:1});
+    }finally{
+      if(imageFlag===undefined)delete process.env.NPP_COMBO_LOT_B_PREVIEW;
+      else process.env.NPP_COMBO_LOT_B_PREVIEW=imageFlag;
+    }
   }finally{
     if(server)await new Promise((resolve,reject)=>server.close(e=>e?reject(e):resolve()));
     await closePool();

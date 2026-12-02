@@ -271,3 +271,43 @@ export function normalizeVariantQuantity<T>(productId: string, variantId: string
 export function importProductUnits<T>(requestId: string, body: unknown, key?: string): Promise<T> {
   return req<T>({ method: 'POST', path: '/api/product-units/import', requestId, body, idempotencyKey: mutationKey(key, 'product-units-import') });
 }
+
+
+// Lot B management only. No generic proxy and no sales mutation.
+export function requestProductCombo<T>(
+  method: 'GET' | 'POST' | 'PATCH',
+  segments: readonly string[],
+  requestId: string,
+  searchParams: URLSearchParams,
+  body: unknown,
+  key?: string,
+): Promise<T> {
+  let path = '/api/products/combos';
+  const [id, sub, ruleId] = segments;
+  const badPath = () => new ProductGatewayError('INVALID_COMBO_PATH', 'Thao tác combo không hợp lệ', 404, false);
+  if (segments.length === 0) {
+    if (method === 'PATCH') throw badPath();
+  } else if (id === 'components') {
+    if (segments.length !== 1 || method !== 'GET') throw badPath();
+    path += '/components';
+  } else {
+    path += '/' + uuid(id, 'INVALID_COMBO_ID', 'Mã combo không hợp lệ');
+    if (segments.length === 1) {
+      if (method === 'POST') throw badPath();
+    } else if (sub === 'preview') {
+      if (segments.length !== 2 || method !== 'POST' || !body || typeof body !== 'object' || Array.isArray(body)
+        || Object.keys(body).some(field => !['warehouseId','bundleCount','channelId','customerId'].includes(field))) throw badPath();
+      path += '/preview';
+    } else {
+      if (sub !== 'prices' || segments.length > 3) throw badPath();
+      path += '/prices';
+      if (segments.length === 3) {
+        if (method !== 'PATCH') throw badPath();
+        path += '/' + uuid(ruleId, 'INVALID_COMBO_PRICE_ID', 'Mã quy tắc giá không hợp lệ');
+      } else if (method === 'PATCH') throw badPath();
+    }
+  }
+  return req<T>({ method, path, requestId, searchParams: method === 'GET' ? searchParams : undefined,
+    body: method === 'GET' ? undefined : body,
+    idempotencyKey: method === 'GET' || sub === 'preview' ? undefined : requiredMutationKey(key, 'product-combo-save') });
+}

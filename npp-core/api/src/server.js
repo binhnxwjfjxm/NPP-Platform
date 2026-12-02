@@ -475,6 +475,7 @@ export function createCoreApiServer(options = {}) {
       PERMISSIONS,
       createContext,
       storageAdapter,
+      comboImageStorageFactory: runtimeConfig.nodeEnv === 'test' ? options.comboImageStorageFactory : undefined,
       env: options.env,
       ownerConfig: options.ownerConfig,
       fetchImpl: options.fetchImpl,

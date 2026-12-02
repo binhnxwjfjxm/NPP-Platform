@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { createIdempotencyKey } from '@npp/contracts';
 
 test.describe('Danh mục sản phẩm', () => {
   test('quản lý loại, nhãn hàng, sản phẩm, SKU, đơn vị, quy đổi và mã vạch trong một module', async ({ page }) => {
@@ -111,4 +112,116 @@ test.describe('Danh mục sản phẩm', () => {
     await page.getByTestId('products-status-filter').selectOption('active');
     await expect(productRow).toBeVisible();
   });
+});
+
+
+test('tạo combo từ SKU thực, xem giá tham chiếu, lưu giá nền và mở lại không nhân đôi', async ({ page, request }) => {
+  const suffix = Date.now().toString(36).toUpperCase() + Math.random().toString(36).slice(2,6).toUpperCase();
+  const key = (operation: string) => ({ 'Idempotency-Key':createIdempotencyKey(operation) });
+  const unitResponse = await request.post('/api/units',{headers:key('combo-e2e-unit'),data:{code:'CBU-'+suffix,name:'Bộ '+suffix,unitKind:'COUNT',allowsFractional:false}});
+  expect(unitResponse.status()).toBe(201);
+  const unit = (await unitResponse.json()).data;
+  const productResponse = await request.post('/api/products',{headers:key('combo-e2e-product'),data:{code:'CBP-'+suffix,name:'Hàng thử '+suffix,isInventoryManaged:true}});
+  expect(productResponse.status()).toBe(201);
+  const product = (await productResponse.json()).data;
+  const sku = 'CBS-'+suffix;
+  const variantResponse = await request.post('/api/products/'+product.id+'/variants',{headers:key('combo-e2e-variant'),data:{sku,name:'Hàng thành phần '+suffix,variantKind:'BASE',isInventoryBase:true,isSellable:true}});
+  expect(variantResponse.status()).toBe(201);
+  const variant = (await variantResponse.json()).data;
+  const assigned = await request.patch('/api/products/'+product.id+'/variants/'+variant.id+'/unit',{data:{unitId:unit.id,conversionToBase:'1',expectedUpdatedAt:variant.updated_at}});
+  expect(assigned.status()).toBe(200);
+  const currentProduct = await request.get('/api/products/'+product.id);
+  expect(currentProduct.ok()).toBeTruthy();
+  const orderable = await request.patch('/api/products/'+product.id,{data:{isOrderable:true,expectedUpdatedAt:(await currentProduct.json()).data.updated_at}});
+  expect(orderable.status()).toBe(200);
+  const listResponse = await request.post('/api/price-lists',{headers:key('combo-e2e-list'),data:{code:'CBL-'+suffix,name:'Giá nền combo '+suffix,listType:'BASE',currencyCode:'VND'}});
+  expect(listResponse.status()).toBe(201);
+  const list = (await listResponse.json()).data;
+  const referencePrice = await request.post('/api/price-lists/'+list.id+'/items',{headers:key('combo-e2e-reference'),data:{variantId:variant.id,adjustmentType:'FIXED_PRICE',amountMinor:'10000',minQuantity:'0'}});
+  expect(referencePrice.status()).toBe(201);
+
+  await page.goto('/products');
+  await page.getByTestId('add-combo-button').click();
+  const modal=page.getByTestId('combo-workspace');
+  await expect(modal).toBeVisible();
+  const comboCode='COMBO-'+suffix;
+  await modal.getByTestId('combo-code').fill(comboCode);
+  await modal.getByTestId('combo-name').fill('Combo thử '+suffix);
+  await modal.getByTestId('combo-unit').selectOption(unit.id);
+  await modal.getByTestId('combo-tax').selectOption('INCLUSIVE');
+  await modal.getByTestId('combo-component-search').fill(sku);
+  await modal.getByRole('button',{name:'Tìm hàng',exact:true}).click();
+  const option=modal.getByRole('button',{name:new RegExp('^'+sku+' — ')});
+  await option.click();
+  await expect(option).toBeDisabled();
+  await modal.getByRole('textbox',{name:'Số lượng '+sku,exact:true}).fill('5');
+  await modal.getByRole('button',{name:'Xem giá tham chiếu',exact:true}).click();
+  await expect(modal.getByText(/Tổng tham chiếu: 50\.000/)).toBeVisible();
+  // Simulate a lost successful response after the real server mutation.
+  const creationKeys: string[] = [];
+  await page.route('**/api/products/combos', async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    creationKeys.push(route.request().headers()['idempotency-key'] ?? '');
+    if (creationKeys.length === 1) {
+      const response = await route.fetch();
+      expect(response.status()).toBe(201);
+      await route.abort('failed');
+    } else await route.continue();
+  });
+  await modal.getByTestId('save-combo').click();
+  await expect(modal.getByRole('alert')).toContainText('Mất kết nối tới Công Ty');
+  await modal.getByTestId('save-combo').click();
+  await expect(modal.getByText('Đã lưu thông tin combo. Chọn chính sách giá để cấu hình giá bán.')).toBeVisible();
+  expect(creationKeys).toHaveLength(2);
+  expect(creationKeys[0]).toMatch(/^[A-Za-z0-9._-]+$/);
+  expect(creationKeys[1]).toBe(creationKeys[0]);
+  // Browser CI intentionally has R2 disabled. Do not claim an image exists
+  // or enable upload when the real backend cannot verify the bucket.
+  await expect(modal.getByTestId('combo-image-status')).toContainText('Kho ảnh R2 chưa sẵn sàng');
+  await expect(modal.getByTestId('combo-image-file')).toBeDisabled();
+  await modal.getByRole('button',{name:'Chính sách giá',exact:true}).click();
+  await modal.getByTestId('combo-price-list').selectOption(list.id);
+  await modal.getByTestId('combo-price-value').fill('4190000');
+  await modal.getByLabel('Tối đa số bộ (bao gồm)',{exact:true}).fill('10');
+  await modal.getByLabel('Từ thời điểm (giờ VN)',{exact:true}).fill('2026-12-05T00:00');
+  await modal.getByLabel('Đến trước thời điểm (giờ VN)',{exact:true}).fill('2026-12-21T00:00');
+  await modal.getByTestId('save-combo-price').click();
+  await expect(modal.getByText('Đã lưu chính sách giá combo')).toBeVisible();
+  await expect(modal.getByText('4.190.000 ₫',{exact:true})).toBeVisible();
+  await modal.getByRole('button',{name:'Về danh sách',exact:true}).click();
+  await modal.getByLabel('Tìm combo',{exact:true}).fill(comboCode);
+  await modal.getByRole('button',{name:'Tìm',exact:true}).click();
+  const row=modal.getByTestId('combo-row-'+comboCode);
+  await expect(row).toBeVisible();
+  await row.getByRole('button',{name:'Sửa',exact:true}).click();
+  await expect(modal.getByRole('textbox',{name:'Số lượng '+sku,exact:true})).toHaveValue('5');
+  await expect(modal.getByTestId('combo-code')).toBeDisabled();
+  await modal.getByRole('button',{name:'Chính sách giá',exact:true}).click();
+  await expect(modal.getByText('4.190.000 ₫',{exact:true})).toHaveCount(1);
+  const combos = await request.get('/api/products/combos?search='+comboCode);
+  expect(combos.ok()).toBeTruthy();
+  const created = (await combos.json()).data;
+  expect(created).toHaveLength(1);
+  const prices = await request.get('/api/products/combos/'+created[0].id+'/prices');
+  expect(prices.ok()).toBeTruthy();
+  const saved = (await prices.json()).data;
+  expect(saved).toHaveLength(1);
+  expect(saved[0].amountMinor).toBe('4190000');
+  expect(Number(saved[0].maxQuantity)).toBe(10);
+  await expect(modal.getByText('Từ 0 đến 10 (bao gồm)',{exact:true})).toBeVisible();
+  expect(new Date(saved[0].effectiveFrom).toISOString()).toBe('2026-12-04T17:00:00.000Z');
+  expect(new Date(saved[0].effectiveTo).toISOString()).toBe('2026-12-20T17:00:00.000Z');
+  const ordinary = await request.get('/api/products?search='+comboCode);
+  expect(ordinary.ok()).toBeTruthy();
+  expect((await ordinary.json()).data).toHaveLength(0);
+});
+
+
+test('không mở combo trên frontend chưa bật môi trường thử nghiệm', async ({ request }) => {
+  const response = await request.get('http://127.0.0.1:3005/api/products/combos');
+  expect(response.status()).toBe(404);
+  expect((await response.json()).error.code).toBe('COMBO_PREVIEW_DISABLED');
+  const imageResponse=await request.get('http://127.0.0.1:3005/api/products/combo-images?comboId=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+  expect(imageResponse.status()).toBe(404);
+  expect((await imageResponse.json()).error.code).toBe('COMBO_PREVIEW_DISABLED');
 });

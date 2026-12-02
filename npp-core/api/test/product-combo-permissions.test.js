@@ -6,6 +6,7 @@ test('combo routes use existing product, price, inventory permissions and deny b
   const permissions={coreProductRead:'product.read',coreProductWrite:'product.write',corePriceRead:'price.read',corePriceWrite:'price.write',coreInventoryRead:'inventory.read'};
   for(const [method,url,granted] of [
     ['GET','/api/products/combos',[]],
+    ['GET','/api/products/combos/components',[]],
     ['POST','/api/products/combos',['product.read']],
     ['GET','/api/products/combos/x/prices',['product.read']],
     ['POST','/api/products/combos/x/prices',['product.read','price.read']],

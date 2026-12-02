@@ -15,9 +15,7 @@ export async function getUnit(client, { installationId, id }) {
   return (await client.query('SELECT id, code, name, unit_kind, allows_fractional, is_active FROM shared.units_of_measure WHERE installation_id=$1 AND id=$2', [installationId, id])).rows[0] ?? null;
 }
 
-export async function getPhysicalComponents(client, { installationId, variantIds }) {
-  return (await client.query(
-    'SELECT v.id, v.sku, v.name, v.unit_id, v.conversion_to_base, v.is_active AS variant_is_active, v.is_sellable, ' +
+const PHYSICAL_COMPONENT_SELECT = 'SELECT v.id, v.sku, v.name, v.unit_id, v.conversion_to_base, v.is_active AS variant_is_active, v.is_sellable, ' +
     'p.is_active AS product_is_active, p.is_orderable AS product_is_orderable, p.is_inventory_managed, ' +
     'u.code AS unit_code, u.name AS unit_name, u.is_active AS unit_is_active, u.allows_fractional, ' +
     'base.base_count, base.base_variant_id, base.base_conversion, base.base_unit_active, base.base_allows_fractional ' +
@@ -27,8 +25,24 @@ export async function getPhysicalComponents(client, { installationId, variantIds
     '(array_agg(b.conversion_to_base ORDER BY b.id))[1] AS base_conversion, bool_and(bu.is_active IS TRUE) AS base_unit_active, bool_and(bu.allows_fractional IS TRUE) AS base_allows_fractional ' +
     'FROM shared.product_variants b LEFT JOIN shared.units_of_measure bu ON bu.installation_id=b.installation_id AND bu.id=b.unit_id ' +
     'WHERE b.installation_id=v.installation_id AND b.product_id=v.product_id AND b.is_inventory_base AND b.is_active) base ON true ' +
-    'WHERE v.installation_id=$1 AND v.id=ANY($2::uuid[])',
+    'WHERE v.installation_id=$1';
+
+export async function getPhysicalComponents(client, { installationId, variantIds }) {
+  return (await client.query(PHYSICAL_COMPONENT_SELECT + ' AND v.id=ANY($2::uuid[])',
     [installationId, variantIds],
+  )).rows;
+}
+
+export async function searchPhysicalComponents(client, { installationId, search, limit, offset }) {
+  // Never search the combo identifier table; a component is a physical SKU.
+  return (await client.query(PHYSICAL_COMPONENT_SELECT +
+    ' AND p.is_active AND p.is_orderable AND p.is_inventory_managed AND v.is_active AND v.is_sellable' +
+    ' AND u.is_active AND v.conversion_to_base > 0 AND base.base_count=1' +
+    ' AND base.base_variant_id IS NOT NULL AND base.base_unit_active AND base.base_conversion=1' +
+    " AND ($2='' OR strpos(lower(concat_ws(' ', v.sku, v.name, p.code, p.name)), lower($2))>0" +
+    " OR EXISTS (SELECT 1 FROM shared.product_barcodes pb WHERE pb.installation_id=v.installation_id AND pb.variant_id=v.id AND pb.is_active AND strpos(lower(pb.normalized_barcode),lower($2))>0))" +
+    ' ORDER BY v.sku,v.id LIMIT $3 OFFSET $4',
+    [installationId, search, limit, offset],
   )).rows;
 }
 

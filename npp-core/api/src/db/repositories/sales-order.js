@@ -97,7 +97,7 @@ const LINE_COLUMNS = `sovl.id, sovl.installation_id, sovl.sales_order_version_id
   sovl.price_list_id, sovl.price_rule_id,
   sovl.price_source, sovl.unit_price, sovl.discount_mode, sovl.discount_value,
   sovl.discount_amount, sovl.tax_mode, sovl.tax_rate, sovl.tax_amount,
-  sovl.line_subtotal, sovl.line_total, sovl.note,
+  sovl.line_subtotal, sovl.line_total, sovl.note, sovl.pricing_trace_snapshot,
   sovl.created_at, sovl.created_by, sovl.updated_at, sovl.updated_by`;
 
 const SKU_OPTION_COLUMNS = `pv.id, pv.product_id, pv.sku, pv.name,

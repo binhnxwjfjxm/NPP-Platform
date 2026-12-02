@@ -1,4 +1,5 @@
 import ProductWorkspace from './product-workspace';
+import { comboLotBPreviewEnabled } from '../../lib/combo-lot-b-preview';
 import type { Product, ProductBrand, ProductCategory, UnitOfMeasure } from '../../lib/product-types';
 import {
   listProductCategories,
@@ -37,6 +38,7 @@ export default async function ProductsPage() {
       initialBrands={initialBrands}
       initialUnits={initialUnits}
       initialError={initialError}
+      comboPreviewEnabled={comboLotBPreviewEnabled()}
     />
   );
 }

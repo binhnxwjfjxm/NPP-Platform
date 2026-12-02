@@ -14,7 +14,7 @@ test('Issue #791 Lô E keeps product, SKU, quantity and unit independent on Sale
   assert.match(salesPrint, /key: 'sku', fieldKey: 'line_sku', label: 'SKU'/);
   assert.match(salesPrint, /key: 'quantity'.*fieldKey: 'line_quantity'.*label: 'SL'/);
   assert.match(salesPrint, /key: 'unit'.*fieldKey: 'line_unit'.*label: 'ĐVT'/);
-  assert.match(salesPrint, /itemName: <strong>\{line\.itemName\}<\/strong>/);
+  assert.match(salesPrint, /itemName: <><strong>\{line\.itemName\}<\/strong>\{comboByLine\.has\(line\.id\) && <div>\{comboByLine\.get\(line\.id\)\}<\/div>\}<\/>/);
   assert.match(salesPrint, /sku: line\.sku/);
   assert.match(salesPrint, /quantity: formatQuantity\(line\.quantity\)/);
   assert.match(salesPrint, /unit: line\.unitName \|\| line\.unitCode/);
@@ -25,7 +25,7 @@ test('Issue #791 Lô E keeps product, SKU, quantity and unit independent on Sale
 
 test('Issue #791 Lô E uses clean browser headers and a safe narrow app margin', () => {
   assert.match(salesPrint, /headingFallback="Hưng Phát"/);
-  assert.match(salesPrint, /title="PHIẾU XUẤT KHO"/);
+  assert.match(salesPrint, /title=\{comboDraftPrint \? 'BẢN NHÁP ĐƠN HÀNG — CHƯA XÁC NHẬN' : 'PHIẾU XUẤT KHO'\}/);
   assert.match(salesPrint, /showSubtitle=\{false\}/);
   assert.match(salesPrint, /showNumber=\{false\}/);
   assert.match(salesPrint, /suppressBrowserHeaders/);

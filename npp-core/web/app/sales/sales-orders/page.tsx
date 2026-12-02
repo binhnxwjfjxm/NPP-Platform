@@ -1,3 +1,4 @@
+import { comboLotBPreviewEnabled } from '../../../lib/combo-lot-b-preview';
 import SalesOrderWorkspace from './SalesOrderWorkspace';
 import { loadSalesOrderBootstrap } from '../../../lib/sales-order-bootstrap';
 import { resolveSalesOrderRequestId } from '../../../lib/sales-order-gateway';
@@ -17,5 +18,5 @@ export default async function SalesOrdersPage({ searchParams }: PageProps) {
   const requestId = resolveSalesOrderRequestId(null);
   const search = firstSearch(searchParams?.search);
   const initialBootstrap = await loadSalesOrderBootstrap(requestId, { search });
-  return <SalesOrderWorkspace initialBootstrap={initialBootstrap} />;
+  return <SalesOrderWorkspace initialBootstrap={initialBootstrap} comboPreviewEnabled={comboLotBPreviewEnabled()} />;
 }

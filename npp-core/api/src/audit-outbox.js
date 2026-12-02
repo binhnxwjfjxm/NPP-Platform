@@ -263,7 +263,7 @@ function expectedCount(value, fallback, minimum, errorCode) {
   return normalized;
 }
 
-export async function withAuditOutboxTransaction({ adapter, mutate }) {
+export async function withAuditOutboxTransaction({ adapter, mutate, repeatableRead = false }) {
   if (!adapter || typeof adapter.connect !== 'function') throw new Error('invalid_audit_outbox_adapter');
   if (typeof mutate !== 'function') throw new Error('invalid_mutation_callback');
 
@@ -277,7 +277,7 @@ export async function withAuditOutboxTransaction({ adapter, mutate }) {
   });
 
   try {
-    await client.query('BEGIN');
+    await client.query(repeatableRead ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN');
     const result = await mutate(trackedClient, {
       buildAuditRecord,
       buildOutboxEvent,

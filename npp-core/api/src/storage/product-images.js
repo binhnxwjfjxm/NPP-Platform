@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   DeleteObjectCommand,
   HeadObjectCommand,
@@ -11,6 +12,15 @@ import {
   normalizeProviderError,
   STORAGE_ERROR_CODES,
 } from './errors.js';
+
+export const SHARED_COMBO_IMAGE_PREFIX = 'app-customer/combos/';
+const COMBO_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export function sharedComboImageKey(comboId) {
+  if (!COMBO_ID_PATTERN.test(String(comboId ?? ''))) {
+    throw createStorageError(STORAGE_ERROR_CODES.keyInvalid, 'Combo image ID is invalid', { statusCode: 400 });
+  }
+  return SHARED_COMBO_IMAGE_PREFIX + comboId + '.webp';
+}
 
 export const SHARED_PRODUCT_IMAGE_PREFIX = 'app-customer/products/';
 export const PRODUCT_IMAGE_CONTENT_TYPE = 'image/webp';
@@ -78,7 +88,7 @@ function publicBase(config) {
   return raw.replace(/\/+$/, '');
 }
 
-export function createSharedProductImageStorage(config, { client, presign = getSignedUrl } = {}) {
+function createSharedImageStorage(config, { client, presign = getSignedUrl } = {}, keyFor = sharedProductImageKey, combo = false) {
   validateConfig(config);
   const providerClient = client ?? new S3Client({
     region: config.r2Region,
@@ -89,8 +99,11 @@ export function createSharedProductImageStorage(config, { client, presign = getS
     },
   });
 
+  const send = command => combo
+    ? providerClient.send(command, { abortSignal: AbortSignal.timeout(10000) })
+    : providerClient.send(command);
   function imageUrl(productCode) {
-    return `${publicBase(config)}/${sharedProductImageKey(productCode)}`;
+    return `${publicBase(config)}/${keyFor(productCode)}`;
   }
 
   async function listImageCodes() {
@@ -121,7 +134,7 @@ export function createSharedProductImageStorage(config, { client, presign = getS
   }
 
   async function createUploadUrl({ productCode, expiresIn = 300 } = {}) {
-    const key = sharedProductImageKey(productCode);
+    const key = keyFor(productCode);
     const ttl = Number(expiresIn);
     if (!Number.isInteger(ttl) || ttl < 1 || ttl > config.r2PresignedUrlMaxSeconds) {
       throw createStorageError(STORAGE_ERROR_CODES.keyInvalid, 'Product image upload URL lifetime is invalid', {
@@ -152,7 +165,7 @@ export function createSharedProductImageStorage(config, { client, presign = getS
   }
 
   async function putImage({ productCode, body } = {}) {
-    const key = sharedProductImageKey(productCode);
+    const key = keyFor(productCode);
     const bytes = Buffer.isBuffer(body)
       ? body
       : body instanceof Uint8Array
@@ -167,12 +180,13 @@ export function createSharedProductImageStorage(config, { client, presign = getS
       });
     }
     try {
-      await providerClient.send(new PutObjectCommand({
+      await send(new PutObjectCommand({
         Bucket: config.r2Bucket,
         Key: key,
         Body: bytes,
         ContentType: PRODUCT_IMAGE_CONTENT_TYPE,
         CacheControl: PRODUCT_IMAGE_CACHE_CONTROL,
+        ...(combo ? { Metadata: { sha256: createHash('sha256').update(bytes).digest('hex') } } : {}),
       }));
       return Object.freeze({ key, size: bytes.length });
     } catch (error) {
@@ -181,9 +195,9 @@ export function createSharedProductImageStorage(config, { client, presign = getS
   }
 
   async function headImage({ productCode } = {}) {
-    const key = sharedProductImageKey(productCode);
+    const key = keyFor(productCode);
     try {
-      const response = await providerClient.send(new HeadObjectCommand({
+      const response = await send(new HeadObjectCommand({
         Bucket: config.r2Bucket,
         Key: key,
       }));
@@ -192,6 +206,7 @@ export function createSharedProductImageStorage(config, { client, presign = getS
         size: Number.isInteger(response?.ContentLength) ? response.ContentLength : null,
         contentType: response?.ContentType || null,
         cacheControl: response?.CacheControl || null,
+        ...(combo ? { contentSha256: response?.Metadata?.sha256 ?? null } : {}),
         etag: String(response?.ETag ?? '').replace(/^"|"$/g, '') || null,
       });
     } catch (error) {
@@ -200,9 +215,9 @@ export function createSharedProductImageStorage(config, { client, presign = getS
   }
 
   async function deleteImage({ productCode } = {}) {
-    const key = sharedProductImageKey(productCode);
+    const key = keyFor(productCode);
     try {
-      await providerClient.send(new DeleteObjectCommand({ Bucket: config.r2Bucket, Key: key }));
+      await send(new DeleteObjectCommand({ Bucket: config.r2Bucket, Key: key }));
       return Object.freeze({ key, deleted: true });
     } catch (error) {
       throw normalizeProviderError(error, STORAGE_ERROR_CODES.deleteFailed, 'Product image deletion failed');
@@ -216,5 +231,20 @@ export function createSharedProductImageStorage(config, { client, presign = getS
     putImage,
     headImage,
     deleteImage,
+  });
+}
+
+export function createSharedProductImageStorage(config, options = {}) {
+  return createSharedImageStorage(config, options);
+}
+
+// Separate typed namespace; no product listing or arbitrary-key/presigned write API.
+export function createSharedComboImageStorage(config, options = {}) {
+  const storage = createSharedImageStorage(config, options, sharedComboImageKey, true);
+  return Object.freeze({
+    imageUrl: comboId => storage.imageUrl(comboId),
+    putImage: ({ comboId, body }) => storage.putImage({ productCode: comboId, body }),
+    headImage: ({ comboId }) => storage.headImage({ productCode: comboId }),
+    deleteImage: ({ comboId }) => storage.deleteImage({ productCode: comboId }),
   });
 }

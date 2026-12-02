@@ -163,11 +163,11 @@ jobs:
           NEXT_PUBLIC_APP_NAME: NPP Core
           FOUNDATION_R2_TEST_ENABLED: "false"
 
-      - name: Install Chromium
+      # Match Core UI and Browser E2E: use the Playwright image with the
+      # exact browser version and dependencies already installed.
+      - name: Prepare Playwright Chromium image
         working-directory: npp-core/web
-        run: |
-          sudo sed -i 's#mirror+file:/etc/apt/apt-mirrors.txt#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/sources.list.d/ubuntu.sources
-          npx playwright install --with-deps chromium
+        run: docker pull mcr.microsoft.com/playwright:v1.62.0-noble
 
       - name: Discover and run isolated Chromium tests
         shell: bash
@@ -184,7 +184,20 @@ jobs:
             exit 1
           fi
           printf '%s\n' "${specs[@]}" > "artifacts/${PACK}/browser-tests.txt"
-          npm --prefix npp-core/web run test:e2e -- "${specs[@]}"
+          docker run --rm \
+            --network host \
+            --ipc host \
+            --env CI \
+            --env NODE_ENV \
+            --env DATABASE_URL \
+            --env TEST_DATABASE_URL \
+            --env DATABASE_SSL_MODE \
+            --env E2E_DATABASE_URL \
+            --env E2E_BACKEND_API_TOKEN \
+            --volume "$GITHUB_WORKSPACE:/work" \
+            --workdir /work/npp-core/web \
+            mcr.microsoft.com/playwright:v1.62.0-noble \
+            npm run test:e2e -- "${specs[@]}"
 
       - name: Record row counts and acceptance metadata
         if: always()
@@ -308,13 +321,28 @@ jobs:
           NEXT_PUBLIC_CORE_API_URL: http://127.0.0.1:3004
           NEXT_PUBLIC_APP_NAME: NPP Core
           FOUNDATION_R2_TEST_ENABLED: "false"
-      - name: Install Chromium
+      # Match Core UI and Browser E2E: use the Playwright image with the
+      # exact browser version and dependencies already installed.
+      - name: Prepare Playwright Chromium image
         working-directory: npp-core/web
-        run: |
-          sudo sed -i 's#mirror+file:/etc/apt/apt-mirrors.txt#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/sources.list.d/ubuntu.sources
-          npx playwright install --with-deps chromium
+        run: docker pull mcr.microsoft.com/playwright:v1.62.0-noble
       - name: Run combined master-data Chromium flows
-        run: npm --prefix npp-core/web run test:e2e -- e2e/customers.spec.ts e2e/suppliers.spec.ts e2e/products.spec.ts e2e/pricing.spec.ts e2e/document-numbering.spec.ts
+        shell: bash
+        run: |
+          docker run --rm \
+            --network host \
+            --ipc host \
+            --env CI \
+            --env NODE_ENV \
+            --env DATABASE_URL \
+            --env TEST_DATABASE_URL \
+            --env DATABASE_SSL_MODE \
+            --env E2E_DATABASE_URL \
+            --env E2E_BACKEND_API_TOKEN \
+            --volume "$GITHUB_WORKSPACE:/work" \
+            --workdir /work/npp-core/web \
+            mcr.microsoft.com/playwright:v1.62.0-noble \
+            npm run test:e2e -- e2e/customers.spec.ts e2e/suppliers.spec.ts e2e/products.spec.ts e2e/pricing.spec.ts e2e/document-numbering.spec.ts
       - name: Record cross-domain acceptance metadata
         if: always()
         shell: bash

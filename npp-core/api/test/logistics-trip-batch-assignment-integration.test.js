@@ -122,7 +122,9 @@ async function seedInventory(pool, config, master) {
       sourceQuantity: '20',
       lotCode: `LOT-${randomUUID().slice(0, 8)}`,
       manufacturedDate: '2026-01-01',
-      expiryDate: '2026-12-01',
+      // Keep the valid-lot fixture valid on any CI execution date; the fixed
+      // historical manufacturing and receipt dates are intentional.
+      expiryDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
       sourceLineReference: `${sourceKey}!2`,
       metadata: { sourceKey },
     }],

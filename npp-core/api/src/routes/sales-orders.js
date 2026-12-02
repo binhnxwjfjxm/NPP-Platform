@@ -241,6 +241,9 @@ async function executeIdempotentMutation(req, res, options, {
       onProcess: async () => {
         const transaction = await withAuditOutboxTransaction({
           adapter: options.getPool(),
+          // A multi-SKU combo quote and its write must share one database
+          // snapshot. Ordinary-order transactions retain their current mode.
+          repeatableRead: Object.hasOwn(payload ?? {}, 'comboGroups'),
           mutate: async (client) => {
             const beforeStartedAt = Date.now();
             let before;

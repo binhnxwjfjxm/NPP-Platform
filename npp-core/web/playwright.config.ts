@@ -14,6 +14,7 @@ const databaseUrl = requiredTestEnv('E2E_DATABASE_URL');
 const backendToken = requiredTestEnv('E2E_BACKEND_API_TOKEN');
 const { ownerCode } = deriveWorkforceE2ECredentials(backendToken);
 const apiEnvironment = {
+  NPP_COMBO_LOT_B_PREVIEW: 'true',
   NODE_ENV: 'test',
   HOST: '127.0.0.1',
   PORT: '3004',
@@ -169,7 +170,7 @@ export default defineConfig({
       command: 'npm run dev',
       url: 'http://127.0.0.1:3003',
       reuseExistingServer: false,
-      env: { ...commonWebEnvironment, PORT: '3003', FOUNDATION_TEST_UI_ENABLED: 'false' },
+      env: { ...commonWebEnvironment, PORT: '3003', FOUNDATION_TEST_UI_ENABLED: 'false', NPP_COMBO_LOT_B_PREVIEW: 'true' },
       timeout: 120_000,
     },
     {

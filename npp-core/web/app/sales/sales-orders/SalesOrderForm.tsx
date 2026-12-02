@@ -271,6 +271,7 @@ export default function SalesOrderForm(props: SalesOrderFormProps) {
         if (!sourceVersion) {
           throw new Error('Đơn nguồn không còn dữ liệu phiên bản để sao chép.');
         }
+        if (sourceVersion.comboGroups?.length || sourceVersion.comboSnapshotInvalid) throw new Error('Chưa hỗ trợ sao chép đơn có combo. Hãy tạo đơn mới và chọn combo.');
         setCopyVersion(prepareSalesOrderCopyVersion(sourceVersion));
         setCopyLoading(false);
       })

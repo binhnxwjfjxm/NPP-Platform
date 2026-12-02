@@ -39,7 +39,7 @@ test('shared business print reads installation template, has no hard-coded compa
 
 test('purchase and sales documents omit zero discount and tax sections', () => {
   for (const source of [poPrint, salesPrint]) { assert.match(source, /isZeroAmount/); assert.match(source, /showDiscount/); assert.match(source, /showTax/); }
-  assert.match(poPrint, /showDiscount \? \[\{ key: 'discount'/); assert.match(poPrint, /showTax \? \[\{ key: 'tax'/); assert.match(salesPrint, /showDiscount \? \[\{ key: 'discount'/); assert.match(salesPrint, /showTax \? \[\{ key: 'tax'/); assert.match(salesPrint, /documentType="SALES_ORDER"/);
+  assert.match(poPrint, /showDiscount \? \[\{ key: 'discount'/); assert.match(poPrint, /showTax \? \[\{ key: 'tax'/); assert.match(salesPrint, /showDiscount \? \[\{ key: 'discount'/); assert.match(salesPrint, /showTax \? \[\{ key: 'tax'/); assert.match(salesPrint, /documentType=\{comboDraftPrint \? undefined : 'SALES_ORDER'\}/);
 });
 
 test('canonical print surfaces remain available', () => {

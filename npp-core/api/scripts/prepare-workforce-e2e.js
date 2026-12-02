@@ -85,6 +85,20 @@ try {
          updated_by = EXCLUDED.updated_by`,
     [installationId, userId, E2E_ACTOR],
   );
+  // Combo preview requires persisted Company tax settings, not the display
+  // fallback returned by entry-settings on a fresh installation. Seed only
+  // the isolated browser-test installation, with the existing legacy defaults.
+  // Leave any existing configuration and walk-in customer bootstrap untouched.
+  if (installationId === 'e2e-installation') {
+    await client.query(
+      `INSERT INTO shared.sales_order_settings (
+         installation_id, walk_in_customer_id, default_tax_mode, default_tax_rate,
+         created_by, updated_by
+       ) VALUES ($1, NULL, 'EXCLUSIVE', 0, $2, $2)
+       ON CONFLICT (installation_id) DO NOTHING`,
+      [installationId, E2E_ACTOR],
+    );
+  }
   await client.query('COMMIT');
 } catch (error) {
   await client.query('ROLLBACK');

@@ -71,7 +71,10 @@ test('printing stays presentation-only and warns after the displayed order chang
 
   assert.match(print, /Đơn đã thay đổi sau lần in gần nhất\. Hãy in lại nếu cần\./);
   assert.match(print, /<BusinessDocumentPrint/);
-  assert.match(print, /documentType="SALES_ORDER"/);
+  // Operational orders keep their configured template; combo drafts deliberately
+  // bypass it so a custom title cannot disguise an unconfirmed draft.
+  assert.match(print, /documentType=\{comboDraftPrint \? undefined : 'SALES_ORDER'\}/);
+  assert.match(print, /title=\{comboDraftPrint \? 'BẢN NHÁP ĐƠN HÀNG — CHƯA XÁC NHẬN' : 'PHIẾU XUẤT KHO'\}/);
   assert.match(print, /onPrint=\{recordPrint\}/);
   assert.match(print, /window\.localStorage\.setItem\(printKey, printFingerprint\)/);
   assert.match(printAction, /window\.print\(\)/);
