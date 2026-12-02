@@ -13,6 +13,12 @@ import * as orders from '../src/services/sales-order.js';
 import * as pricing from '../src/services/pricing.js';
 import { executeInventoryPost } from '../src/services/inventory-ledger.js';
 import { upsertInventoryTrackingPolicy } from '../src/services/inventory-lots.js';
+import { issueDirectSalesOrderStock } from '../src/services/sales-direct-stock-issue.js';
+import { completeDirectSalesOrder, settleDirectSalesOrder } from '../src/services/sales-manual-completion.js';
+import { getManualReturnEligibility, receiveManualOrderReturn } from '../src/services/sales-manual-return.js';
+import { rebuildCosting } from '../src/services/inventory-costing.js';
+import { grossMarginReport } from '../src/routes/reporting-finance.js';
+import { createGrossMarginReportingExport, normalizeGrossMarginReportingExportSelection } from '../src/services/reporting-gross-margin-export.js';
 
 const ACTOR='test:combo';
 const BEFORE='2026-12-04T23:59:59+07:00';
@@ -275,6 +281,168 @@ async function verifyComboPickupLifecycle({pool,config,server,f,order}) {
   const finalVersion=final.salesOrder.versions.find(row=>row.status==='confirmed');
   assert.deepEqual(finalVersion.lines.map(row=>[row.id,row.lineTotal,row.taxAmount]),version.lines.map(row=>[row.id,row.lineTotal,row.taxAmount]));
   assert.deepEqual(finalVersion.comboGroups,version.comboGroups);
+}
+
+
+/** A different managed warehouse, two physical positions, real direct issue,
+ * undelivered return, settlement and immutable MWA cost facts. Test service
+ * clocks explicitly so the ledger's business dates do not depend on CI time. */
+async function verifyComboDirectLifecycle({pool,config,f,draftCtx,transact,comboId,fullPayload}) {
+  const installationId=config.installationId;
+  const warehouseId=randomUUID(),locA=randomUUID(),locB=randomUUID(),addressId=randomUUID();
+  const branchId=(await pool.query('SELECT branch_id FROM shared.warehouses WHERE installation_id=$1 AND id=$2',[installationId,f.warehouseId])).rows[0].branch_id;
+  await pool.query("INSERT INTO shared.warehouses (id,installation_id,branch_id,code,name,warehouse_type,location_management_mode,is_active,created_by,updated_by) VALUES ($1,$2,$3,'WH3','Kho giao trực tiếp','main','MANAGED',true,$4,$4)",[warehouseId,installationId,branchId,ACTOR]);
+  await pool.query("INSERT INTO shared.warehouse_locations (id,installation_id,warehouse_id,code,name,location_type,is_active,created_by,updated_by) VALUES ($1,$3,$4,'A','Kệ A','storage',true,$5,$5),($2,$3,$4,'B','Kệ B','storage',true,$5,$5)",[locA,locB,installationId,warehouseId,ACTOR]);
+  await pool.query("INSERT INTO shared.customer_addresses (id,installation_id,customer_id,label,recipient_name,address_line1,province,country_code,is_default,is_active,created_by,updated_by) VALUES ($1,$2,$3,'Cửa hàng','Người nhận','123 Đường kiểm thử','TP HCM','VN',true,true,$4,$4)",[addressId,installationId,f.customer,ACTOR]);
+  const baseContext={...draftCtx,permissions:Object.values(PERMISSIONS),scopes:{...draftCtx.scopes,warehouseIds:[warehouseId]}};
+  const fresh=(receivedAt)=>({...baseContext,receivedAt,requestId:'combo-direct-'+randomUUID()});
+  const key=(name)=>'combo-direct-'+name+'-'+randomUUID();
+  const check=async action=>{const result=await transact(action);assert.equal(result.ok,true,JSON.stringify(result));return result;};
+  const opening=async(date,at,lines)=>{
+    const result=await executeInventoryPost({adapter:pool,requestContext:fresh(at),idempotencyKey:key('opening'),payload:{
+      movementType:'OPENING_BALANCE',sourceDomain:'INVENTORY',sourceDocumentType:'OPENING_BALANCE_IMPORT',sourceDocumentId:key('stock'),documentDate:date,
+      lines:lines.map(([locationId,sourceVariantId,sourceQuantity,unitCost])=>({warehouseId,locationId,sourceVariantId,sourceQuantity,direction:'IN',metadata:{unitCost,currencyCode:'VND'}})),
+    }});
+    assert.equal(result.ok,true,JSON.stringify(result));
+  };
+  await opening('2026-12-05','2026-12-05T02:00:00Z',[[locA,f.base,'50','1000'],[locB,f.base,'50','1000'],[locA,f.tea,'10','2000']]);
+  const stock=async()=>Object.fromEntries((await pool.query(
+    'SELECT base_variant_id,sum(on_hand_quantity) AS quantity,sum(reserved_quantity) AS reserved FROM inventory.inventory_balances WHERE installation_id=$1 AND warehouse_id=$2 GROUP BY base_variant_id',
+    [installationId,warehouseId])).rows.map(row=>[row.base_variant_id,[Number(row.quantity),Number(row.reserved)]]));
+  const checkStock=async(milk,tea)=>assert.deepEqual(await stock(),{[f.base]:[milk,0],[f.tea]:[tea,0]});
+  const balance=async()=>Number((await pool.query(
+    "SELECT balance FROM accounting.customer_receivable_balances WHERE installation_id=$1 AND customer_id=$2 AND currency_code='VND'",
+    [installationId,f.customer])).rows[0]?.balance??0);
+  const savedQuote=await service.previewCombo(pool,{requestContext:fresh(START),id:comboId,payload:{warehouseId,bundleCount:'1',channelId:f.channel,customerId:f.customer,priceAt:START}});
+  assert.equal(savedQuote.ok,true,JSON.stringify(savedQuote));
+  const common={...fullPayload,warehouseId,comboGroups:[{comboId,bundleCount:'1',expectedFingerprint:savedQuote.preview.fingerprint}]};
+  const read=async(id,at)=>{const result=await orders.getSalesOrder(pool,{requestContext:fresh(at),id});assert.equal(result.ok,true,JSON.stringify(result));return result.salesOrder;};
+  async function confirm(payload,at){
+    const created=await check(client=>orders.createSalesOrder(client,{requestContext:fresh(START),payload}));
+    const result=await check(client=>orders.confirmSalesOrder(client,{requestContext:fresh(at),id:created.salesOrder.id,idempotencyKey:key('confirm')}));
+    const order=result.salesOrder;
+    assert.equal(order.fulfillmentStatus,'reserved');
+    assert.equal(Number(order.versions.find(v=>v.status==='confirmed').total),4610000);
+    return order;
+  }
+  async function issue(order,mode,at){
+    const result=await check(client=>issueDirectSalesOrderStock(client,{requestContext:fresh(at),id:order.id,expectedRevision:order.revision,idempotencyKey:key('issue'),mode}));
+    assert.equal(result.salesOrder.fulfillmentStatus,'issued');
+    const version=order.versions.find(v=>v.status==='confirmed');
+    const movement=(await pool.query(
+      'SELECT id,base_variant_id,base_quantity_delta,location_id,metadata FROM inventory.inventory_movement_lines WHERE installation_id=$1 AND movement_id=$2',
+      [installationId,result.movementId])).rows;
+    assert.deepEqual(new Set(movement.map(row=>row.metadata.salesOrderLineId)),new Set(version.lines.map(row=>row.id)));
+    for(const line of version.lines){
+      const portions=movement.filter(row=>row.metadata.salesOrderLineId===line.id);
+      assert.equal(portions.reduce((n,row)=>n-Number(row.base_quantity_delta),0),Number(line.baseQuantity));
+      assert.ok(portions.every(row=>row.base_variant_id===(line.variantId===f.tea?f.tea:f.base)&&[locA,locB].includes(row.location_id)));
+    }
+    return {order:result.salesOrder,version,movement};
+  }
+  async function complete(order,mode,at,expected){
+    const result=await check(client=>completeDirectSalesOrder(client,{requestContext:fresh(at),id:order.id,expectedRevision:order.revision,mode}));
+    assert.equal(Number(result.receivable.original_amount),expected);
+    const completed=await read(order.id,at);
+    assert.equal(completed.status,'closed');
+    assert.equal(completed.settlementStatus,'pending');
+    return {order:completed,receivableId:result.receivable.id};
+  }
+  async function settle(order,amount,mode,at){
+    const result=await check(client=>settleDirectSalesOrder(client,{requestContext:fresh(at),id:order.id,expectedRevision:order.revision,idempotencyKey:key('settle'),mode,payload:{paidAmount:String(amount),paymentMethod:'CASH'}}));
+    assert.ok(result.customerPayment);
+    return read(order.id,at);
+  }
+  const postingLines=async(id)=>(await pool.query(
+    'SELECT sales_order_line_id,accepted_base_quantity,gross_amount,discount_amount,tax_amount,line_amount FROM accounting.receivable_document_lines WHERE installation_id=$1 AND receivable_document_id=$2',
+    [installationId,id])).rows;
+  const expectedFor=(version,returned)=>version.lines.map(line=>{
+    const qty=Number(line.baseQuantity)-(returned.get(line.id)??0);
+    const ratio=qty/Number(line.baseQuantity);
+    return {id:line.id,qty,gross:Number(line.lineSubtotal)*ratio,discount:Number(line.discountAmount)*ratio,tax:Number(line.taxAmount)*ratio,total:Number(line.lineTotal)*ratio};
+  }).filter(row=>row.qty>0);
+  async function checkPostings(id,expected){
+    const rows=await postingLines(id);
+    assert.equal(rows.length,expected.length);
+    for(const line of expected){
+      const posted=rows.find(row=>row.sales_order_line_id===line.id);
+      assert.ok(posted);
+      assert.deepEqual([Number(posted.accepted_base_quantity),Number(posted.gross_amount),Number(posted.discount_amount),Number(posted.tax_amount),Number(posted.line_amount)],
+        [line.qty,line.gross,line.discount,line.tax,line.total]);
+    }
+  }
+
+  await checkStock(100,10);
+  assert.equal(await balance(),0);
+  const manual=await confirm({...common,deliveryMode:'DELIVERY',deliveryExecutionMode:'MANUAL',collectionPolicy:'COLLECT_ON_DELIVERY',customerAddressId:addressId},'2026-12-06T01:00:00Z');
+  const first=await issue(manual,'MANUAL','2026-12-06T02:00:00Z');
+  await checkStock(23,9);
+  const group=first.version.comboGroups[0];
+  const carton=first.version.lines.find(row=>row.variantId===f.pack&&group.components.some(component=>component.lineId===row.id));
+  const tea=first.version.lines.find(row=>row.variantId===f.tea);
+  assert.ok(first.movement.filter(row=>row.metadata.salesOrderLineId===carton.id).length>1,'60 base units must span two 50-unit positions');
+  const eligible=await getManualReturnEligibility(pool,{requestContext:fresh('2026-12-06T03:00:00Z'),id:manual.id});
+  assert.equal(eligible.ok,true,JSON.stringify(eligible));
+  assert.equal(eligible.lines.length,4);
+  const returned=new Map([[carton.id,30],[tea.id,1]]);
+  const receipt=await check(client=>receiveManualOrderReturn(client,{
+    requestContext:fresh('2026-12-06T03:00:00Z'),id:manual.id,expectedRevision:first.order.revision,idempotencyKey:key('return'),
+    payload:{mode:'PARTIAL',lines:[...returned].map(([salesOrderLineId,quantity])=>({salesOrderLineId,quantity:String(quantity)}))},
+  }));
+  await checkStock(53,10);
+  const over=await transact(client=>receiveManualOrderReturn(client,{
+    requestContext:fresh('2026-12-06T03:30:00Z'),id:manual.id,expectedRevision:receipt.salesOrder.revision,idempotencyKey:key('over-return'),
+    payload:{mode:'PARTIAL',lines:[{salesOrderLineId:carton.id,quantity:'31'}]},
+  }));
+  assert.equal(over.code,'MANUAL_RETURN_EXCEEDS_ISSUED');
+  assert.equal(await balance(),0);
+  const expected=expectedFor(first.version,returned);
+  const manualTotal=expected.reduce((n,row)=>n+row.total,0);
+  const manualRevenue=expected.reduce((n,row)=>n+row.gross-row.discount,0);
+  const completed=await complete(receipt.salesOrder,'MANUAL','2026-12-06T04:00:00Z',manualTotal);
+  await checkPostings(completed.receivableId,expected);
+  assert.equal(await balance(),manualTotal);
+  const partPaid=await settle(completed.order,1000000,'MANUAL','2026-12-06T05:00:00Z');
+  assert.equal(partPaid.settlementStatus,'partially_paid');
+  assert.equal(await balance(),manualTotal-1000000);
+  const excess=await transact(client=>settleDirectSalesOrder(client,{
+    requestContext:fresh('2026-12-06T05:30:00Z'),id:manual.id,expectedRevision:partPaid.revision,idempotencyKey:key('overpay'),mode:'MANUAL',
+    payload:{paidAmount:String(manualTotal-1000000+1),paymentMethod:'CASH'},
+  }));
+  assert.equal(excess.code,'PAYMENT_EXCEEDS_ORDER_TOTAL');
+  const paid=await settle(partPaid,manualTotal-1000000,'MANUAL','2026-12-06T06:00:00Z');
+  assert.equal(paid.settlementStatus,'paid');
+  assert.equal(await balance(),0);
+
+  await opening('2026-12-07','2026-12-07T01:00:00Z',[[locA,f.base,'100','1000']]);
+  const pickup=await confirm(common,'2026-12-07T02:00:00Z');
+  const second=await issue(pickup,'PICKUP','2026-12-07T03:00:00Z');
+  await checkStock(76,9);
+  const pickupExpected=expectedFor(second.version,new Map());
+  const pickupRevenue=pickupExpected.reduce((n,row)=>n+row.gross-row.discount,0);
+  const pickedUp=await complete(second.order,'PICKUP','2026-12-07T04:00:00Z',4610000);
+  await checkPostings(pickedUp.receivableId,pickupExpected);
+  assert.equal(await balance(),4610000);
+  assert.equal((await settle(pickedUp.order,4610000,'PICKUP','2026-12-07T05:00:00Z')).settlementStatus,'paid');
+  assert.equal(await balance(),0);
+
+  const costContext=fresh('2026-12-08T02:00:00Z');
+  const rebuilt=await check(client=>rebuildCosting(client,{requestContext:costContext,idempotencyKey:key('cost'),payload:{warehouseIds:[warehouseId]}}));
+  assert.equal(rebuilt.run.methodVersion,'MWA_V1');
+  const filters={from:'2026-12-06',to:'2026-12-07',warehouseId};
+  const report=await grossMarginReport(pool,costContext,filters,[warehouseId]);
+  assert.deepEqual(report.exceptions,[],JSON.stringify(report.exceptions));
+  assert.equal(Number(report.summary.netRevenueVnd),manualRevenue+pickupRevenue);
+  // Manual: 77 issued - 30 returned milk, all tea returned.
+  // Pickup: 77 milk and one tea; true cost uses original movement facts.
+  assert.equal(Number(report.summary.cogsVnd),126000);
+  assert.equal(Number(report.summary.grossMarginVnd),manualRevenue+pickupRevenue-126000);
+  const manualRows=report.lines.filter(row=>row.accountingDocumentId===completed.receivableId);
+  assert.equal(manualRows.reduce((n,row)=>n+Number(row.netRevenue),0),manualRevenue);
+  assert.equal(manualRows.reduce((n,row)=>n+Number(row.cogs),0),47000);
+  const selection=normalizeGrossMarginReportingExportSelection({dimension:'lines',format:'csv',columns:['documentNumber','sku','netRevenue','cogs']});
+  const exported=await createGrossMarginReportingExport(pool,{requestContext:costContext,filters,warehouseIds:[warehouseId],selection});
+  try{assert.equal(exported.rowCount,Number(report.summary.comparableLineCount));assert.ok(exported.size>0);}finally{await exported.cleanup();}
 }
 
 test('combo commercial facts reconcile integer unit-price rounding, tax and overflow',()=>{
@@ -713,6 +881,7 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal(pickup.ok,true,JSON.stringify(pickup));
       await verifyComboPickupLifecycle({pool,config,server,f,order:pickup.salesOrder});
       assert.equal((await quote(f.warehouseId)).preview.availableBundles,'1');
+      await verifyComboDirectLifecycle({pool,config,f,draftCtx,transact,comboId:id,fullPayload});
     } finally {
       if(lotBFlag===undefined)delete process.env.NPP_COMBO_LOT_B_PREVIEW; else process.env.NPP_COMBO_LOT_B_PREVIEW=lotBFlag;
       if(lotCFlag===undefined)delete process.env.NPP_COMBO_LOT_C_PREVIEW; else process.env.NPP_COMBO_LOT_C_PREVIEW=lotCFlag;
