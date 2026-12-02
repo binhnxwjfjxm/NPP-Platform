@@ -16,7 +16,7 @@ const detail = read('../app/sales/sales-orders/SalesOrderDetail.tsx');
 const print = read('../app/sales/sales-orders/SalesOrderPrintSheet.tsx');
 
 test('đơn bán hàng đã huỷ có số đơn vẫn hiển thị hành động in mà không hồi sinh chứng từ', () => {
-  assert.match(detail, /current && order\.number && \['confirmed', 'closed', 'cancelled'\]\.includes\(order\.status\)/);
+  assert.match(detail, /current && !current\.comboSnapshotInvalid && \(\(order\.number && \['confirmed', 'closed', 'cancelled'\]\.includes\(order\.status\)\) \|\| \(order\.status === 'draft' && comboGroups\.length > 0\)\)/);
   assert.doesNotMatch(detail, /current && order\.number && \['confirmed', 'closed'\]\.includes\(order\.status\)/);
 });
 
@@ -30,7 +30,7 @@ test('phiếu xuất kho dùng tên Công Ty ngắn và khối lượng nằm tr
   const metaBlock = print.slice(metaStart, columnsStart);
   const totalsBlock = print.slice(totalsStart, noteStart);
 
-  assert.match(print, /title="PHIẾU XUẤT KHO"/);
+  assert.match(print, /title=\{comboDraftPrint \? 'BẢN NHÁP ĐƠN HÀNG — CHƯA XÁC NHẬN' : 'PHIẾU XUẤT KHO'\}/);
   assert.match(print, /headingFallback="Hưng Phát"/);
   assert.match(metaBlock, /key: 'customer', label: 'Khách hàng'/);
   assert.match(metaBlock, /key: 'document_date', label: 'Ngày đơn'/);

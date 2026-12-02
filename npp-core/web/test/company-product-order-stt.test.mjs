@@ -65,7 +65,8 @@ test('Đơn bán giữ hàng mới trên cùng nhưng lưu và in theo thứ t�
   assert.match(form, /setLines\(\(current\) => \[pending, \.\.\.current\]\)/);
   assert.match(form, /value=\{lines\.length - index\}/);
   assert.match(form, /lines: \[\.\.\.lines\]\.reverse\(\)\.map/);
-  assert.match(form, /return \[\.\.\.\(version\?\.lines \?\? \[\]\)\]\.reverse\(\)\.map/);
+  assert.match(form, /const comboLineIds = new Set\(version\?\.comboGroups\?\.flatMap\(group => group\.components\.map\(component => component\.lineId\)\) \?\? \[\]\)/);
+  assert.match(form, /return \[\.\.\.\(version\?\.lines \?\? \[\]\)\]\.filter\(line => !comboLineIds\.has\(line\.id\)\)\.reverse\(\)\.map/);
   assert.match(form, /const canonicalLines = \[\.\.\.lines\]\.reverse\(\)/);
   assert.match(form, /details: \[\.\.\.canonicalDetails\]\.reverse\(\)/);
   assert.match(form, /current\.slice\(0, sourceIndex\), split, \.\.\.current\.slice\(sourceIndex\)/);

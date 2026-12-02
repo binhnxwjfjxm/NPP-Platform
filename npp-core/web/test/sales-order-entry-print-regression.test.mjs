@@ -37,7 +37,7 @@ test('Phiếu xuất kho in đậm toàn bộ Ghi chú mà vẫn giữ xuống d
   const sharedCss = readWeb('app/components/business-document-print.module.css');
   const browserPrint = readWeb('app/components/print-document.tsx');
 
-  assert.match(salesPrint, /note=\{version\.note \? <strong>\{version\.note\}<\/strong> : undefined\}/);
+  assert.match(salesPrint, /note=\{comboDraftPrint \? <strong>Chưa xác nhận — không dùng để xuất kho\. \{version\.note\}<\/strong> : version\.note \? <strong>\{version\.note\}<\/strong> : undefined\}/);
   assert.match(sharedPrint, /<section className=\{styles\.note\}><strong>Ghi chú:<\/strong> \{note\}<\/section>/);
   assert.match(sharedCss, /\.note\s*\{[^}]*white-space:\s*pre-wrap;/);
   assert.match(browserPrint, /cloneNode\(true\)/);

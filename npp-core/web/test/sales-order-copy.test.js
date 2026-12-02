@@ -23,10 +23,12 @@ const stockIssueConfirmSource = readFileSync(
   'utf8',
 );
 
-test('mọi Sales Order đều có liên kết sao chép an toàn mở màn tạo đơn hiện tại ở tab mới khi có quyền tạo', () => {
+test('đơn thường ở mọi trạng thái có liên kết sao chép khi có quyền tạo; combo chưa hỗ trợ sao chép', () => {
   assert.doesNotMatch(detailSource, /\{order\.status === 'cancelled' \? \(/);
   assert.match(detailSource, /canCreate: boolean/);
-  assert.match(detailSource, /\{props\.canCreate \? \(/);
+  assert.match(detailSource, /const hasCombo = comboGroups\.length > 0 \|\| Boolean\(current\?\.comboSnapshotInvalid\)/);
+  assert.match(detailSource, /\{props\.canCreate && !hasCombo \? \(/);
+  assert.match(formEntrySource, /if \(sourceVersion\.comboGroups\?\.length \|\| sourceVersion\.comboSnapshotInvalid\) throw new Error/);
   assert.match(workspaceSource, /canCreate=\{canCreate\}/);
   assert.match(detailSource, /quickAction: 'create'/);
   assert.match(detailSource, /copyFrom: orderId/);

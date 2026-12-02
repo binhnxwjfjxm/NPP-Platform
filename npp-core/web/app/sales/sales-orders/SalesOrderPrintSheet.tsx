@@ -109,11 +109,14 @@ export default function SalesOrderPrintSheet({
     }
   }
 
+  // Draft combo print must not inherit a configured warehouse-slip title
+  // or hidden warning/total fields from the operational print template.
   return (
     <div>
       <BusinessDocumentPrint
         id={`sales-order-${order.id}-${version.id}`}
-        documentType="SALES_ORDER"
+        key={comboDraftPrint ? 'combo-draft' : 'sales-order'}
+        documentType={comboDraftPrint ? undefined : 'SALES_ORDER'}
         actionLabel="In đơn"
         actionVariant="text"
         onPrint={recordPrint}
