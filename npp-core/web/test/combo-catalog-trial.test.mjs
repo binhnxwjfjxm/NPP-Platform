@@ -32,7 +32,12 @@ test('Production BFF allows inactive definitions and price setup, not activation
 test('Catalog UI, gateway, image and sales use separate capability wiring',()=>{
   const read=p=>readFileSync(new URL(p,import.meta.url),'utf8');
   assert.match(read('../app/products/page.tsx'),/comboCatalogOnly=\{catalogMode === 'catalog-only'\}/);
-  assert.match(read('../app/products/product-combo-workspace.tsx'),/!catalogOnly \|\| !form\.isActive/);
+  const ui=read('../app/products/product-combo-workspace.tsx');
+  assert.match(ui,/!catalogOnly \|\| \(!form\.isActive && \(!selected \|\| selected\.isActive === false\)\)/);
+  assert.match(ui,/disabled=\{busy \|\| \(catalogOnly && row\.isActive\)\}[^>]*onClick=\{\(\)=>void run\(\(\)=>openPrices\(row\.id\)\)\}/);
+  assert.match(ui,/catalogOnly && selected\.isActive !== false/);
+  assert.match(read('../lib/product-gateway.ts'),/path = '\/api\/products\/combos\/catalog-trial' \+ path\.slice/);
+  assert.match(read('../app/api/products/combos/[[...segments]]/route.ts'),/requestProductCombo\([^\n]+catalogMode === 'catalog-only'\)/);
   assert.match(read('../app/products/product-combo-workspace.tsx'),/catalogOnly \? <p>Ảnh combo/);
   assert.match(read('../app/api/products/combos/[[...segments]]/route.ts'),/allowsComboCatalogRequest\(catalogMode, method, segments, body\)/);
   assert.match(read('../app/sales/sales-orders/page.tsx'),/comboPreviewEnabled=\{comboLotBPreviewEnabled\(\)\}/);

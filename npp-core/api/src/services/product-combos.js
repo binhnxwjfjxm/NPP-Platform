@@ -158,7 +158,10 @@ export async function getCombo(client, { installationId, id }) {
 }
 
 // All mutations run inside the route's canonical audited transaction.
-export async function createCombo(client, { installationId, payload, actorId }) {
+const trialConflict = () => failure('COMBO_CATALOG_TRIAL_CONFLICT', 'Chỉ được thiết lập thử combo chưa kinh doanh. Hãy tải lại danh sách combo.');
+
+export async function createCombo(client, { installationId, payload, actorId, catalogOnly = false }) {
+  if (catalogOnly && payload?.isActive !== false) return trialConflict();
   await lockComboCatalogWrites(client, installationId);
   const id = randomUUID();
   const checked = await prepareDefinition(client, installationId, id, payload);
@@ -167,11 +170,12 @@ export async function createCombo(client, { installationId, payload, actorId }) 
   await repo.insertRevision(client, { installationId, id, revision: '1', data: checked.data, actorId });
   return getCombo(client, { installationId, id });
 }
-export async function updateCombo(client, { installationId, id, payload, actorId }) {
+export async function updateCombo(client, { installationId, id, payload, actorId, catalogOnly = false }) {
   if (!uuid(id)) return failure('COMBO_NOT_FOUND', 'Không tìm thấy combo');
   await lockComboCatalogWrites(client, installationId);
   const previous = mapCombo(await repo.getCombo(client, { installationId, id, forUpdate: true }));
   if (!previous) return failure('COMBO_NOT_FOUND', 'Không tìm thấy combo');
+  if (catalogOnly && (previous.isActive !== false || payload?.isActive !== false)) return trialConflict();
   if (!revisionMatches(payload?.expectedRevision, previous.revision)) return failure('COMBO_REVISION_CONFLICT', 'Combo đã được thay đổi, hãy tải lại');
   const checked = await prepareDefinition(client, installationId, id, payload, previous);
   if (!checked.ok) return checked;
@@ -211,15 +215,29 @@ async function preparePriceItem(client, installationId, id, payload, previous = 
   return { ok: true, data: { ...data, priceListId } };
 }
 
-export async function createComboPriceItem(client, { installationId, id, payload, actorId }) {
-  const found = await getCombo(client, { installationId, id });
+// Take the same catalog lock as definition activation, then read the current
+// parent revision under lock. A web preflight alone cannot prevent a race.
+async function requireInactiveTrialCombo(client, { installationId, id }) {
+  if (!uuid(id)) return failure('COMBO_NOT_FOUND', 'Không tìm thấy combo');
+  await lockComboCatalogWrites(client, installationId);
+  const combo = mapCombo(await repo.getCombo(client, { installationId, id, forUpdate: true }));
+  if (!combo) return failure('COMBO_NOT_FOUND', 'Không tìm thấy combo');
+  return combo.isActive === false ? { ok: true, combo } : trialConflict();
+}
+
+export async function createComboPriceItem(client, { installationId, id, payload, actorId, catalogOnly = false }) {
+  const found = await (catalogOnly ? requireInactiveTrialCombo(client, { installationId, id }) : getCombo(client, { installationId, id }));
   if (!found.ok) return found;
   const checked = await preparePriceItem(client, installationId, id, payload);
   if (!checked.ok) return checked;
   return { ok: true, item: mapPrice(await repo.insertPriceItem(client, { installationId, id, itemId: randomUUID(), data: checked.data, actorId })) };
 }
-export async function updateComboPriceItem(client, { installationId, id, itemId, payload, actorId }) {
+export async function updateComboPriceItem(client, { installationId, id, itemId, payload, actorId, catalogOnly = false }) {
   if (!uuid(id) || !uuid(itemId)) return failure('COMBO_PRICE_NOT_FOUND', 'Không tìm thấy quy tắc giá');
+  if (catalogOnly) {
+    const found = await requireInactiveTrialCombo(client, { installationId, id });
+    if (!found.ok) return found;
+  }
   const row = await repo.getPriceItem(client, { installationId, id, itemId, forUpdate: true });
   if (!row) return failure('COMBO_PRICE_NOT_FOUND', 'Không tìm thấy quy tắc giá');
   const previous = mapPrice(row);

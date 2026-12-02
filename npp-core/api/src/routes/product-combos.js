@@ -81,7 +81,10 @@ async function mutate(req,res,options,context,pathname,payload,fn,entityKey,stat
 
 export async function handleProductComboRoutes(req,res,options) {
   const url=new URL(req.url??'/','http://127.0.0.1');
-  const path=url.pathname;
+  const rawPath=url.pathname;
+  const trialRoot='/api/products/combos/catalog-trial';
+  const catalogOnly=rawPath===trialRoot || rawPath.startsWith(trialRoot+'/');
+  const path=catalogOnly ? '/api/products/combos'+rawPath.slice(trialRoot.length) : rawPath;
   if (path!=='/api/products/combos' && !path.startsWith('/api/products/combos/')) return false;
   res.setHeader('Cache-Control','no-store');
   const match=path.match(/^\/api\/products\/combos(?:\/([^/]+)(?:\/(preview|prices|image)(?:\/([^/]+))?)?)?$/);
@@ -98,7 +101,8 @@ export async function handleProductComboRoutes(req,res,options) {
     (id&&sub==='preview'&&!itemId&&method==='POST') ||
     (id&&sub==='image'&&!itemId&&['GET','PUT','DELETE'].includes(method)) ||
     (id&&sub==='prices'&&((!itemId&&['GET','POST'].includes(method))||(itemId&&method==='PATCH'))));
-  if(!valid){sendError(res,error('METHOD_NOT_ALLOWED','Phương thức không được hỗ trợ',405),options.requestId,options.receivedAt);return true;}
+  const trialMutation=!componentSearch && (method==='POST' && !id || method==='PATCH' && id && !sub || sub==='prices' && ['POST','PATCH'].includes(method));
+  if(!valid || (catalogOnly && !trialMutation)){sendError(res,error('METHOD_NOT_ALLOWED','Phương thức không được hỗ trợ',405),options.requestId,options.receivedAt);return true;}
   const read=method==='GET'||sub==='preview';
   const permissions=[read||sub==='prices'?options.PERMISSIONS.coreProductRead:options.PERMISSIONS.coreProductWrite];
   if(sub==='prices'||sub==='preview') permissions.push(read?options.PERMISSIONS.corePriceRead:options.PERMISSIONS.corePriceWrite);
@@ -147,9 +151,10 @@ export async function handleProductComboRoutes(req,res,options) {
       else sendSuccess(res,result.preview??result.items??result.combo??result.combos,options.requestId,options.receivedAt);
     }else{
       const fn=client=>sub==='prices'
-        ? itemId?service.updateComboPriceItem(client,{...base,itemId,payload}):service.createComboPriceItem(client,{...base,payload})
-        : id?service.updateCombo(client,{...base,payload}):service.createCombo(client,{...base,payload});
-      await mutate(req,res,options,context,path,payload,fn,sub==='prices'?'item':'combo',method==='POST'?201:200);
+        ? itemId?service.updateComboPriceItem(client,{...base,itemId,payload,catalogOnly}):service.createComboPriceItem(client,{...base,payload,catalogOnly})
+        : id?service.updateCombo(client,{...base,payload,catalogOnly}):service.createCombo(client,{...base,payload,catalogOnly});
+      // Distinct idempotency scope: a trial request cannot replay an ordinary write.
+      await mutate(req,res,options,context,rawPath,payload,fn,sub==='prices'?'item':'combo',method==='POST'?201:200);
     }
   }catch(e){sendStorageError(res,options,e);}
   return true;

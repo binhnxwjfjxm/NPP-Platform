@@ -10,6 +10,9 @@ test('combo routes use existing product, price, inventory permissions and deny b
     ['POST','/api/products/combos',['product.read']],
     ['GET','/api/products/combos/x/prices',['product.read']],
     ['POST','/api/products/combos/x/prices',['product.read','price.read']],
+    ['POST','/api/products/combos/catalog-trial',['product.read']],
+    ['POST','/api/products/combos/catalog-trial/x/prices',['product.read','price.read']],
+    ['PATCH','/api/products/combos/catalog-trial/x/prices/y',['product.read','price.read']],
     ['POST','/api/products/combos/x/preview',['product.read','price.read']],
   ]){
     let status;

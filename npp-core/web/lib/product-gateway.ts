@@ -281,6 +281,7 @@ export function requestProductCombo<T>(
   searchParams: URLSearchParams,
   body: unknown,
   key?: string,
+  catalogOnly = false,
 ): Promise<T> {
   let path = '/api/products/combos';
   const [id, sub, ruleId] = segments;
@@ -306,6 +307,12 @@ export function requestProductCombo<T>(
         path += '/' + uuid(ruleId, 'INVALID_COMBO_PRICE_ID', 'Mã quy tắc giá không hợp lệ');
       } else if (method === 'PATCH') throw badPath();
     }
+  }
+  // The server-selected trial endpoint fails closed on an older API release.
+  // Never forward a production trial write to the unrestricted ordinary path.
+  if (catalogOnly && method !== 'GET') {
+    if (sub === 'preview') throw badPath();
+    path = '/api/products/combos/catalog-trial' + path.slice('/api/products/combos'.length);
   }
   return req<T>({ method, path, requestId, searchParams: method === 'GET' ? searchParams : undefined,
     body: method === 'GET' ? undefined : body,

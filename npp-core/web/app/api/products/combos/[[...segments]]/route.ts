@@ -23,7 +23,7 @@ async function handle(request: NextRequest, context: Context, method: 'GET' | 'P
     return NextResponse.json({ error: { code: 'COMBO_CATALOG_TRIAL_RESTRICTED', message: 'Đợt thiết lập thử chỉ cho lưu combo ngừng kinh doanh và cấu hình giá; chưa mở bán.', retryable: false }, requestId }, { status: 409, headers });
   }
   try {
-    const data = await requestProductCombo(method, segments, requestId, request.nextUrl.searchParams, body, request.headers.get('idempotency-key') ?? undefined);
+    const data = await requestProductCombo(method, segments, requestId, request.nextUrl.searchParams, body, request.headers.get('idempotency-key') ?? undefined, catalogMode === 'catalog-only');
     return NextResponse.json({ data, requestId }, { status: method === 'POST' && context.params.segments?.[1] !== 'preview' ? 201 : 200, headers });
   } catch (error) {
     const normalized = normalizeProductGatewayError(error);
