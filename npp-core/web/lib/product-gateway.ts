@@ -294,6 +294,10 @@ export function requestProductCombo<T>(
     path += '/' + uuid(id, 'INVALID_COMBO_ID', 'Mã combo không hợp lệ');
     if (segments.length === 1) {
       if (method === 'POST') throw badPath();
+    } else if (sub === 'preview') {
+      if (segments.length !== 2 || method !== 'POST' || !body || typeof body !== 'object' || Array.isArray(body)
+        || Object.keys(body).some(field => !['warehouseId','bundleCount','channelId','customerId'].includes(field))) throw badPath();
+      path += '/preview';
     } else {
       if (sub !== 'prices' || segments.length > 3) throw badPath();
       path += '/prices';
@@ -305,5 +309,5 @@ export function requestProductCombo<T>(
   }
   return req<T>({ method, path, requestId, searchParams: method === 'GET' ? searchParams : undefined,
     body: method === 'GET' ? undefined : body,
-    idempotencyKey: method === 'GET' ? undefined : requiredMutationKey(key, 'product-combo-save') });
+    idempotencyKey: method === 'GET' || sub === 'preview' ? undefined : requiredMutationKey(key, 'product-combo-save') });
 }

@@ -318,7 +318,7 @@ export async function previewCombo(client, { requestContext, id, payload }) {
   const allocation = allocateComboPrice({ bundlePriceMinor:String(bundlePrice.resolution.finalUnitPriceMinor),bundleCount,taxBasis:combo.taxBasis,components:priceInput });
   const commercial = buildComboCommercialFacts(allocation,String(settings.default_tax_rate));
   if (!commercial.ok) return commercial;
-  const snapshot = { schemaVersion:1, comboId:combo.id, comboRevision:combo.revision, sku:combo.sku, name:combo.name, unitId:combo.unitId,
+  const snapshot = { schemaVersion:1, comboId:combo.id, comboRevision:combo.revision, sku:combo.sku, name:combo.name, unitId:combo.unitId, unitName:unit.unit.name,
     bundleCount, warehouseId, taxBasis:combo.taxBasis, price:bundlePrice.resolution,
     components:snapshots.map((row,i)=>({ ...row, ...commercial.lines[i], position:i+1 })),
     basisTotalMinor:allocation.basisTotalMinor, totals:commercial.totals };

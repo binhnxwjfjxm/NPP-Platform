@@ -81,6 +81,9 @@ export default function SalesOrderDetail(props: Props) {
   }
 
   const current = activeVersion(order);
+  const comboGroups = current?.comboGroups ?? [];
+  const hasCombo = comboGroups.length > 0 || Boolean(current?.comboSnapshotInvalid);
+  const comboByLine = new Map(comboGroups.flatMap((group, index) => group.components.map(component => [component.lineId, { group, index }] as const)));
   const amendment = pendingVersion(order);
   const fulfillment = order.fulfillment;
   const stockBySalesOrderLineId = new Map(
@@ -107,7 +110,7 @@ export default function SalesOrderDetail(props: Props) {
           <p>{order.customerCode} · Kho {order.warehouseName}</p>
         </div>
         <div className={styles.inlineActions}>
-          {props.canCreate ? (
+          {props.canCreate && !hasCombo ? (
             <a
               href={salesOrderCopyHref(order.id)}
               target="_blank"
@@ -133,7 +136,7 @@ export default function SalesOrderDetail(props: Props) {
               {hasIssued ? 'Đã xuất kho' : 'Xuất kho'}
             </button>
           ) : null}
-          {current && order.number && ['confirmed', 'closed', 'cancelled'].includes(order.status)
+          {current && !current.comboSnapshotInvalid && ((order.number && ['confirmed', 'closed', 'cancelled'].includes(order.status)) || (order.status === 'draft' && comboGroups.length > 0))
             ? <SalesOrderPrintSheet order={order} version={current} />
             : null}
           <span className={styles.statusPill} data-sales-order-tone={order.status}>{orderLabels[order.status] ?? order.status}</span>
@@ -208,6 +211,8 @@ export default function SalesOrderDetail(props: Props) {
             <span>Chiết khấu <b>{formatMoney(current.discountTotal)} ₫</b></span>
             <span>Thuế <b>{formatMoney(current.taxTotal)} ₫</b></span>
           </div>
+          {hasCombo && <p role="status">Đơn combo chưa được xác nhận để giao hàng. {current.comboSnapshotInvalid ? 'Cần kiểm tra dữ liệu nhóm đã lưu.' : 'Các dòng hàng thành phần giữ nguyên giá đã lưu.'}</p>}
+          {comboGroups.map((group, index) => <p key={group.groupId}><strong>Combo {index + 1} · {group.sku} — {group.name} × {group.bundleCount} bộ</strong> · {formatMoney(group.components.reduce((sum, row) => sum + Number(row.lineTotal), 0))} ₫</p>)}
           <div className={styles.linesTable} data-testid="sales-order-stock-observation">
             <div className={styles.lineHeader} style={lineGrid}>
               <span>STT</span><span>Sản phẩm</span><span>SL</span><span>Tồn thực tế</span><span>Đơn khác đang giữ</span><span>Khả dụng cho đơn này</span><span>Đơn giá</span><span>Thành tiền</span>
@@ -217,7 +222,7 @@ export default function SalesOrderDetail(props: Props) {
               return (
                 <div className={styles.lineRow} style={lineGrid} key={line.id}>
                   <BusinessSequenceNumber rowIndex={rowIndex} className={styles.lineSequence} />
-                  <span><b>{line.itemName}</b></span>
+                  <span><b>{line.itemName}</b>{comboByLine.has(line.id) && <small>Combo {comboByLine.get(line.id)!.index + 1} · {comboByLine.get(line.id)!.group.sku}</small>}</span>
                   <span>{formatQuantity(line.quantity)} {line.unitName || line.unitCode}</span>
                   <span>{stockValue(stock, stock?.warehouseOnHandBaseQuantity)}</span>
                   <span>
@@ -258,7 +263,7 @@ export default function SalesOrderDetail(props: Props) {
         {order.status === 'draft' && (
           <div className={styles.inlineActions}>
             {props.canUpdate && <button type="button" onClick={props.onEditDraft}>Sửa đơn nháp</button>}
-            {props.canConfirm && <button type="button" className={styles.primaryButton} disabled={props.busy} onClick={props.onConfirm}>Xác nhận &amp; cấp số</button>}
+            {props.canConfirm && !hasCombo && <button type="button" className={styles.primaryButton} disabled={props.busy} onClick={props.onConfirm}>Xác nhận &amp; cấp số</button>}
           </div>
         )}
         {isManual && hasIssued && order.status === 'confirmed' && (

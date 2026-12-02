@@ -33,6 +33,9 @@ import {
   SalesOrderUiError,
 } from './sales-order-ui';
 import styles from './sales-orders.module.css';
+import SalesOrderComboEditor from './SalesOrderComboEditor';
+import type { ComboDraft, ComboOrderContext } from '../../../lib/sales-order-combo-types';
+import { initialComboDrafts, currentComboQuote } from '../../../lib/sales-order-combo-types';
 
 export type SalesOrderFormMode = 'create' | 'draft' | 'amendment' | 'manual-edit';
 
@@ -92,6 +95,7 @@ type Props = {
   warehouses: Warehouse[];
   products: Product[];
   canConfirm: boolean;
+  comboPreviewEnabled?: boolean;
   canQuickCreateCustomer: boolean;
   canPriceOverride: boolean;
   canDiscountOverride: boolean;
@@ -174,7 +178,8 @@ function versionDeliveryAddressLine1(version?: SalesOrderVersion | null): string
 function versionLines(version: SalesOrderVersion | null | undefined, mode: SalesOrderFormMode): LineDraft[] {
   const documentDiscountActive = version?.documentDiscountMode !== 'NONE'
     && (parseScaled(version?.documentDiscountValue ?? '0', true) ?? 0n) > 0n;
-  return [...(version?.lines ?? [])].reverse().map((line) => ({
+  const comboLineIds = new Set(version?.comboGroups?.flatMap(group => group.components.map(component => component.lineId)) ?? []);
+  return [...(version?.lines ?? [])].filter(line => !comboLineIds.has(line.id)).reverse().map((line) => ({
     clientLineId: line.id,
     productId: null,
     variantId: line.variantId,
@@ -601,6 +606,11 @@ export default function SalesOrderCommercialForm(props: Props) {
   const noteAttemptValueRef = useRef((version?.note ?? '').trim());
   const [showMore, setShowMore] = useState(Boolean(version?.note));
   const [lines, setLines] = useState<LineDraft[]>(() => versionLines(version, props.mode));
+  const [comboDrafts, setComboDrafts] = useState<ComboDraft[]>(() => initialComboDrafts(version?.comboGroups));
+  const [comboPending, setComboPending] = useState(false);
+  const comboContext: ComboOrderContext = { customerMode, customerId: customerMode === 'WALK_IN' ? null : customerId, warehouseId, channelId: salesChannelId, priceSelectionMode, currency: 'VND' };
+  const comboEnabled = Boolean(props.comboPreviewEnabled && (props.mode === 'create' || props.mode === 'draft'));
+  const comboStale = comboDrafts.some(group => !currentComboQuote(group, comboContext));
   const [expandedLineId, setExpandedLineId] = useState<string | null>(null);
   const [lineVariantChoices, setLineVariantChoices] = useState<Record<string, LineVariantChoiceState>>({});
   const [lineVariantErrors, setLineVariantErrors] = useState<Record<string, string>>({});
@@ -665,7 +675,8 @@ export default function SalesOrderCommercialForm(props: Props) {
 
   const estimate = useMemo(() => {
     const canonicalLines = [...lines].reverse();
-    const gross = canonicalLines.map(grossMinor);
+    const comboRows = comboDrafts.flatMap(group => group.quote.components.map(component => ({ group, component })));
+    const gross = [...canonicalLines.map(grossMinor), ...comboRows.map(row => BigInt(row.component.allocatedBasisMinor))];
     const grossTotal = gross.reduce((sum, value) => sum + value, 0n);
     const lineDiscounts = canonicalLines.map(lineDiscountMinor);
     const lineDiscountValid = lineDiscounts.every((value) => value !== null);
@@ -680,18 +691,32 @@ export default function SalesOrderCommercialForm(props: Props) {
       : lineDiscountValues;
     const canonicalDetails = canonicalLines.map((line, index) =>
       estimateLine(line, effectiveDiscounts[index] ?? 0n));
+    const groupTotals: Record<string, string> = {};
+    const comboDetails = comboRows.map(({ group, component }, index) => {
+      const basis = BigInt(component.allocatedBasisMinor);
+      const rounding = BigInt(component.roundingDiscountMinor);
+      const additional = documentDiscountTotal > 0n ? documentAllocations?.[canonicalLines.length + index] ?? 0n : 0n;
+      const net = basis - additional;
+      const rate = parseScaled(component.taxRate, true) ?? 0n;
+      const tax = rate === 0n ? 0n : halfUp(net * rate, component.taxMode === 'INCLUSIVE' ? HUNDRED + rate : HUNDRED);
+      const total = component.taxMode === 'INCLUSIVE' ? net : net + tax;
+      groupTotals[group.key] = (BigInt(groupTotals[group.key] ?? '0') + total).toString();
+      return { gross: basis + rounding, discount: additional + rounding, tax, total };
+    });
+    const allDetails = [...canonicalDetails, ...comboDetails];
     return {
       valid: target !== null && documentAllocations !== null && lineDiscountValid && !mixedScope,
-      gross: grossTotal,
-      discount: effectiveDiscounts.reduce((sum, value) => sum + value, 0n),
-      tax: canonicalDetails.reduce((sum, value) => sum + value.tax, 0n),
-      total: canonicalDetails.reduce((sum, value) => sum + value.total, 0n),
+      gross: allDetails.reduce((sum, value) => sum + value.gross, 0n),
+      discount: allDetails.reduce((sum, value) => sum + value.discount, 0n),
+      tax: allDetails.reduce((sum, value) => sum + value.tax, 0n),
+      total: allDetails.reduce((sum, value) => sum + value.total, 0n),
+      groupTotals,
       lineDiscountTotal,
       documentDiscountTotal,
       mixedScope,
       details: [...canonicalDetails].reverse(),
     };
-  }, [documentDiscountMode, documentDiscountValue, lines]);
+  }, [documentDiscountMode, documentDiscountValue, lines, comboDrafts]);
 
   const hasLineDiscount = lines.some((line) => (parseScaled(line.discountValue || '0', true) ?? 0n) > 0n);
   const deliveryChoice: SalesOrderDeliveryChoice = deliveryMode === 'PICKUP' ? 'PICKUP' : (deliveryExecutionMode ?? 'TRIP');
@@ -1338,7 +1363,11 @@ export default function SalesOrderCommercialForm(props: Props) {
       return 'Khách vãng lai không được bán chịu hoặc giao trước thu sau';
     }
     if (deliveryMode === 'DELIVERY' && !deliveryExecutionMode) return 'Hãy chọn hình thức giao nhận';
-    if (lines.length === 0) return 'Đơn bán hàng phải có ít nhất một SKU';
+    if (version?.comboSnapshotInvalid) return 'Dữ liệu combo đã lưu không đầy đủ. Hãy tải lại đơn.';
+    if ((version?.comboGroups?.length || comboDrafts.length) && !comboEnabled) return 'Không thể sửa combo bằng màn hình này.';
+    if (comboPending || comboStale) return 'Hãy hoàn tất xem giá combo trước khi lưu.';
+    if (comboDrafts.length && priceSelectionMode !== 'STANDARD') return 'Combo phải sử dụng giá theo kênh bán hiện hành.';
+    if (lines.length === 0 && comboDrafts.length === 0) return 'Đơn bán hàng phải có ít nhất một SKU hoặc combo';
     if (lines.some((line) => !parseScaled(line.quantity, false))) return 'Số lượng hàng hóa chưa hợp lệ';
     if (lines.some((line) => line.resolvingPrice)) return 'Hệ thống đang tính giá, hãy đợi hoàn tất';
     // Price 0 explicitly entered by an authorized user is valid. A product
@@ -1415,6 +1444,12 @@ export default function SalesOrderCommercialForm(props: Props) {
       documentDiscountMode,
       documentDiscountValue: documentDiscountMode === 'NONE' ? '0' : documentDiscountValue,
       ...(estimate.discount > 0n ? { documentDiscountReason: documentDiscountReason.trim() } : {}),
+      ...(comboDrafts.length || version?.comboGroups?.length ? {
+        comboGroups: comboDrafts.map(group => ({
+          comboId: group.quote.comboId, bundleCount: group.bundleCount, expectedFingerprint: group.quote.fingerprint,
+          ...(group.sourceGroupId ? { sourceGroupId: group.sourceGroupId } : {}),
+        })),
+      } : {}),
       lines: [...lines].reverse().map((line) => ({
         variantId: line.variantId,
         quantity: compactQuantity(line.quantity),
@@ -1451,6 +1486,7 @@ export default function SalesOrderCommercialForm(props: Props) {
   }
 
   async function save(confirmAfter: boolean) {
+    if (confirmAfter && comboDrafts.length) return onError('Đơn combo chỉ được lưu nháp.');
     const issue = validate();
     if (issue) return onError(issue);
     const noteValueAtSave = noteDraftRef.current.trim();
@@ -1777,6 +1813,8 @@ export default function SalesOrderCommercialForm(props: Props) {
             <p className={styles.keyboardHint}>Gõ để tìm, ↑↓ để chọn, Enter để thêm. Giá được tính theo kênh bán, khách hàng, SKU, số lượng và thời điểm.</p>
           </section>
 
+          {comboEnabled && <SalesOrderComboEditor groups={comboDrafts} context={comboContext} disabled={busy} groupTotals={estimate.groupTotals}
+            onChange={groups => { setComboDrafts(groups); markDirty(); }} onPending={setComboPending} />}
           <section className={styles.orderLines} aria-label="Hàng hóa trong đơn">
             <header className={styles.lineTableHeader}><span>STT</span><span>Hàng hóa</span><span>ĐVT</span><span>SL</span><span>Đơn giá</span><span>CK</span><span>Thành tiền</span><span /></header>
             {lines.map((line, index) => {
@@ -2022,10 +2060,10 @@ export default function SalesOrderCommercialForm(props: Props) {
             )}
           </section>
           <section className={styles.taxSummary} aria-label="Tổng kết thuế và thanh toán">
-            <div><span>Tiền hàng theo giá cuối</span><strong>{unresolvedPriceLines.length ? '—' : vnd(estimate.gross)}</strong></div>
-            <div><span>Chiết khấu</span><strong>{unresolvedPriceLines.length ? '—' : `- ${vnd(estimate.discount)}`}</strong></div>
-            <div><span>Thuế sau phân bổ</span><strong>{unresolvedPriceLines.length ? '—' : vnd(estimate.tax)}</strong></div>
-            <div className={styles.grandTotal}><span>Tổng thanh toán dự kiến</span><strong>{unresolvedPriceLines.length ? 'Chưa đủ giá' : vnd(estimate.total)}</strong></div>
+            <div><span>Tiền hàng theo giá cuối</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending) ? '—' : vnd(estimate.gross)}</strong></div>
+            <div><span>Chiết khấu</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending) ? '—' : `- ${vnd(estimate.discount)}`}</strong></div>
+            <div><span>Thuế sau phân bổ</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending) ? '—' : vnd(estimate.tax)}</strong></div>
+            <div className={styles.grandTotal}><span>Tổng thanh toán dự kiến</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending) ? 'Chưa đủ giá' : vnd(estimate.total)}</strong></div>
           </section>
           <div className={styles.footerActions}>
             <button type="button" onClick={requestClose}>Đóng</button>
@@ -2034,7 +2072,7 @@ export default function SalesOrderCommercialForm(props: Props) {
             ) : (
               <>
                 <button type="button" className={styles.primaryButton} disabled={busy} onClick={() => void save(false)}>{busy ? 'Đang lưu…' : 'Lưu nháp'}</button>
-                {props.canConfirm && <button type="button" className={styles.confirmButton} disabled={busy} onClick={() => void save(true)}>Lưu và xác nhận</button>}
+                {props.canConfirm && !comboDrafts.length && !version?.comboSnapshotInvalid && <button type="button" className={styles.confirmButton} disabled={busy} onClick={() => void save(true)}>Lưu và xác nhận</button>}
               </>
             )}
           </div>

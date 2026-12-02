@@ -18,7 +18,7 @@ async function handle(request: NextRequest, context: Context, method: 'GET' | 'P
   }
   try {
     const data = await requestProductCombo(method, context.params.segments ?? [], requestId, request.nextUrl.searchParams, body, request.headers.get('idempotency-key') ?? undefined);
-    return NextResponse.json({ data, requestId }, { status: method === 'POST' ? 201 : 200, headers });
+    return NextResponse.json({ data, requestId }, { status: method === 'POST' && context.params.segments?.[1] !== 'preview' ? 201 : 200, headers });
   } catch (error) {
     const normalized = normalizeProductGatewayError(error);
     return NextResponse.json({ error: { code: normalized.code, message: normalized.publicMessage, retryable: normalized.retryable, details: normalized.details }, requestId }, { status: normalized.statusCode, headers });

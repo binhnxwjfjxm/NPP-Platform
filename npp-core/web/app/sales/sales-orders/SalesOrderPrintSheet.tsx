@@ -81,6 +81,8 @@ export default function SalesOrderPrintSheet({
     ? version.walkInPhone
     : textValue(version.customerAddress?.phone);
   const lines = version.lines ?? [];
+  const comboDraftPrint = order.status === 'draft' && Boolean(version.comboGroups?.length);
+  const comboByLine = new Map((version.comboGroups ?? []).flatMap((group, index) => group.components.map(component => [component.lineId, 'Combo ' + (index + 1) + ' · ' + group.sku + ' × ' + group.bundleCount + ' bộ'] as const)));
   const showDiscount = !isZeroAmount(version.discountTotal)
     || lines.some((line) => !isZeroAmount(line.discountAmount));
   const showTax = !isZeroAmount(version.taxTotal)
@@ -115,7 +117,7 @@ export default function SalesOrderPrintSheet({
         actionLabel="In đơn"
         actionVariant="text"
         onPrint={recordPrint}
-        title="PHIẾU XUẤT KHO"
+        title={comboDraftPrint ? 'BẢN NHÁP ĐƠN HÀNG — CHƯA XÁC NHẬN' : 'PHIẾU XUẤT KHO'}
         headingFallback="Hưng Phát"
         showSubtitle={false}
         showNumber={false}
@@ -151,7 +153,7 @@ export default function SalesOrderPrintSheet({
           id: line.id,
           cells: {
             no: line.lineNumber,
-            itemName: <strong>{line.itemName}</strong>,
+            itemName: <><strong>{line.itemName}</strong>{comboByLine.has(line.id) && <div>{comboByLine.get(line.id)}</div>}</>,
             sku: line.sku,
             quantity: formatQuantity(line.quantity),
             unit: line.unitName || line.unitCode,
@@ -167,8 +169,8 @@ export default function SalesOrderPrintSheet({
           ...(showTax ? [{ key: 'total_tax', label: 'Thuế', value: `${formatMoney(version.taxTotal)} ₫` }] : []),
           { key: 'total_total', label: 'TỔNG CỘNG', value: `${formatMoney(version.total)} ₫`, emphasis: true },
         ]}
-        note={version.note ? <strong>{version.note}</strong> : undefined}
-        signatures={['Người lập', 'Kho giao hàng', 'Khách hàng']}
+        note={comboDraftPrint ? <strong>Chưa xác nhận — không dùng để xuất kho. {version.note}</strong> : version.note ? <strong>{version.note}</strong> : undefined}
+        signatures={comboDraftPrint ? ['Người lập'] : ['Người lập', 'Kho giao hàng', 'Khách hàng']}
         testId="sales-order-print-sheet"
       />
       {changedAfterPrint ? <small role="status">Đơn đã thay đổi sau lần in gần nhất. Hãy in lại nếu cần.</small> : null}

@@ -1,3 +1,5 @@
+import type { SalesOrderComboGroup, ComboSelection } from './sales-order-combo-types';
+
 export type SalesOrderStatus = 'draft' | 'confirmed' | 'cancelled' | 'closed';
 export type SalesOrderVersionStatus = 'draft' | 'confirmed' | 'superseded' | 'cancelled';
 export type SalesOrderCollectionPolicy = 'PREPAID' | 'COLLECT_ON_DELIVERY' | 'COLLECT_AFTER_DELIVERY' | 'CREDIT_TERMS';
@@ -28,7 +30,7 @@ export type SalesOrderChannel = {
 };
 
 export type SalesPriceStep = {
-  kind: 'RESOLUTION' | 'BASE' | 'RULE' | 'SKIPPED' | 'MANUAL_OVERRIDE' | 'HISTORY_REFERENCE' | 'SAVED_LINE_PRICE';
+  kind: 'RESOLUTION' | 'BASE' | 'RULE' | 'SKIPPED' | 'MANUAL_OVERRIDE' | 'HISTORY_REFERENCE' | 'SAVED_LINE_PRICE' | 'COMBO_COMPONENT_V1';
   reason?: string;
   resolutionFingerprint?: string;
   channelId?: string | null;
@@ -133,6 +135,8 @@ export type SalesOrderVersion = {
   confirmedAt: string | null;
   confirmedBy: string | null;
   lines?: SalesOrderLine[];
+  comboGroups?: SalesOrderComboGroup[];
+  comboSnapshotInvalid?: boolean;
 };
 
 export type SalesOrderFulfillmentLine = {
@@ -344,6 +348,7 @@ export type SalesOrderEntrySettingsUpdate = {
 };
 
 export type SalesOrderDraftPayload = {
+  comboGroups?: ComboSelection[];
   sourceType?: SalesOrderSourceType;
   sourceId?: string;
   sourceOutletId?: string;
