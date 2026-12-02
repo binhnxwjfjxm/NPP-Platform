@@ -17,6 +17,10 @@ import { issueDirectSalesOrderStock } from '../src/services/sales-direct-stock-i
 import { completeDirectSalesOrder, settleDirectSalesOrder } from '../src/services/sales-manual-completion.js';
 import { getManualReturnEligibility, receiveManualOrderReturn } from '../src/services/sales-manual-return.js';
 import { rebuildCosting } from '../src/services/inventory-costing.js';
+import { recordDriverDeliveryAttempt } from '../src/services/logistics-driver-delivery.js';
+import { receiveTripReturn, closeReconciledTrip } from '../src/services/logistics-trip-reconciliation.js';
+import { recordCodCollection, createCodHandover, getDriverCodOverview } from '../src/services/cod-settlement-driver.js';
+import { acceptCodHandover } from '../src/services/cod-settlement-reconciliation.js';
 import { grossMarginReport } from '../src/routes/reporting-finance.js';
 import { createGrossMarginReportingExport, normalizeGrossMarginReportingExportSelection } from '../src/services/reporting-gross-margin-export.js';
 
@@ -446,6 +450,195 @@ async function verifyComboDirectLifecycle({pool,config,f,draftCtx,transact,combo
   const selection=normalizeGrossMarginReportingExportSelection({dimension:'lines',format:'csv',columns:['documentNumber','sku','netRevenue','cogs']});
   const exported=await createGrossMarginReportingExport(pool,{requestContext:costContext,filters,warehouseIds:[warehouseId],selection});
   try{assert.equal(exported.rowCount,Number(report.summary.comparableLineCount));assert.ok(exported.size>0);}finally{await exported.cleanup();}
+}
+
+
+/** Real trip dispatch, accepted delivery, driver custody, return and refund.
+ * Dispatch/attempt/reconciliation use one deterministic business timeline.
+ * Route mutations and the existing accounting services retain their own
+ * transaction and authorization boundaries; no financial/stock fixtures. */
+async function verifyComboTripLifecycle({pool,config,server,f,draftCtx,transact,fullPayload}) {
+  const installationId=config.installationId;
+  const key=(name)=>'combo-trip-'+name+'-'+randomUUID();
+  const company=(receivedAt)=>({...draftCtx,receivedAt,requestId:key('request'),permissions:Object.values(PERMISSIONS)});
+  const check=async result=>{const value=await result;assert.equal(value.ok,true,JSON.stringify(value));return value;};
+  const employeeId=randomUUID();
+  await pool.query("INSERT INTO shared.employees (id,installation_id,code,full_name,is_active,created_by,updated_by) VALUES ($1,$2,'COMBO-DRIVER','Tài xế combo',true,$3,$3)",[employeeId,installationId,ACTOR]);
+  const addressId=(await pool.query('SELECT id FROM shared.customer_addresses WHERE installation_id=$1 AND customer_id=$2 AND is_active AND is_default',[installationId,f.customer])).rows[0].id;
+  const driver=(receivedAt)=>({...company(receivedAt),employeeId,actorId:'test:combo-driver',roles:[],sourceApp:'delivery-web'});
+  const baseUrl='http://127.0.0.1:'+server.address().port;
+  async function api(path,{payload,requestKey=key('api'),status=payload===undefined?200:201,errorCode}={}){
+    const response=await fetch(baseUrl+path,{method:payload===undefined?'GET':'POST',
+      headers:{Authorization:'Bearer '+config.backendApiToken,...(payload===undefined?{}:{'Content-Type':'application/json','Idempotency-Key':requestKey})},
+      ...(payload===undefined?{}:{body:JSON.stringify(payload)})});
+    const body=await response.json();
+    assert.equal(response.status,status,path+' '+JSON.stringify(body));
+    if(errorCode){assert.equal(body.error.code,errorCode);return body.error;}
+    return body.data;
+  }
+  const stock=async()=>Object.fromEntries((await pool.query(
+    'SELECT base_variant_id,sum(on_hand_quantity) AS quantity,sum(reserved_quantity) AS reserved FROM inventory.inventory_balances WHERE installation_id=$1 AND warehouse_id=$2 GROUP BY base_variant_id',
+    [installationId,f.warehouseId])).rows.map(row=>[row.base_variant_id,[Number(row.quantity),Number(row.reserved)]]));
+  const checkStock=async(milk,tea,heldMilk=0,heldTea=0)=>assert.deepEqual(await stock(),{[f.base]:[milk,heldMilk],[f.tea]:[tea,heldTea]});
+  const balance=async()=>Number((await pool.query(
+    "SELECT balance FROM accounting.customer_receivable_balances WHERE installation_id=$1 AND customer_id=$2 AND currency_code='VND'",
+    [installationId,f.customer])).rows[0]?.balance??0);
+  await checkStock(120,10);
+  assert.equal(await balance(),0);
+  const created=await check(transact(client=>orders.createSalesOrder(client,{requestContext:company(START),payload:{
+    ...fullPayload,deliveryMode:'DELIVERY',deliveryExecutionMode:'TRIP',collectionPolicy:'COLLECT_ON_DELIVERY',customerAddressId:addressId,
+  }})));
+  const order=(await check(transact(client=>orders.confirmSalesOrder(client,{requestContext:company(START),id:created.salesOrder.id,idempotencyKey:key('confirm')})))).salesOrder;
+  const version=order.versions.find(row=>row.status==='confirmed');
+  assert.equal(Number(version.total),4610000);
+  const salesLines=new Map(version.lines.map(row=>[row.id,row]));
+  const group=version.comboGroups[0];
+  const carton=version.lines.find(row=>row.variantId===f.pack&&group.components.some(component=>component.lineId===row.id));
+  assert.ok(carton);
+  const work=(await api('/api/inventory/fulfillment-work')).filter(row=>row.salesOrderId===order.id);
+  assert.equal(work.length,4);
+  for(const demand of work){
+    const allocated=await api('/api/inventory/fulfillment-demands/'+demand.fulfillmentDemandId+'/allocate',{payload:{mode:'AUTO'}});
+    for(const allocation of allocated.allocation.allocations){
+      const path='/api/inventory/fulfillment-allocations/'+allocation.id;
+      await api(path+'/pick',{payload:{quantity:allocation.allocatedBaseQuantity}});
+      await api(path+'/pack',{payload:{quantity:allocation.allocatedBaseQuantity}});
+    }
+  }
+  await checkStock(120,10,77,1);
+  const eligible=await api('/api/delivery-orders/eligibility?salesOrderId='+order.id);
+  assert.equal(eligible.length,4);
+  assert.ok(eligible.every(row=>row.handoverMode==='DELIVERY'));
+  const delivery=(await api('/api/delivery-orders',{payload:{
+    lines:eligible.map(row=>({fulfillmentAllocationId:row.fulfillmentAllocationId,quantity:String(salesLines.get(row.salesOrderLineId).baseQuantity)})),
+  }})).deliveryOrder;
+  assert.equal((await api('/api/delivery-orders/'+delivery.id+'/confirm',{payload:{}})).deliveryOrder.status,'ready_to_dispatch');
+  const route=await api('/api/logistics/routes',{payload:{code:'COMBO-ROUTE',name:'Tuyến combo',defaultWarehouseId:f.warehouseId}});
+  const vehicle=await api('/api/logistics/vehicles',{payload:{code:'COMBO-VEHICLE',licensePlate:'51C-12345',vehicleType:'Xe tải'}});
+  const profile=await api('/api/logistics/drivers',{payload:{employeeId,licenseReference:'B2-TEST'}});
+  const trip=(await api('/api/logistics/trips',{payload:{warehouseId:f.warehouseId,deliveryRouteId:route.id,vehicleId:vehicle.id,primaryDriverId:profile.id,plannedStartAt:'2026-12-05T01:00:00Z'}})).trip;
+  const tripPath='/api/logistics/trips/'+trip.id;
+  const assigned=await api(tripPath+'/assign',{payload:{deliveryOrderId:delivery.id},status:200});
+  assert.equal(assigned.trip.stops.length,1);
+  assert.equal((await api(tripPath+'/plan',{payload:{},status:200})).trip.status,'planned');
+  assert.equal((await api(tripPath+'/lock',{payload:{},status:200})).trip.status,'locked');
+  const dispatchPayload={dispatchedAt:'2026-12-05T02:00:00Z',handoverReceiverName:'Tài xế combo'};
+  const dispatchKey=key('dispatch');
+  const dispatched=await api(tripPath+'/dispatch',{payload:dispatchPayload,status:200,requestKey:dispatchKey});
+  assert.equal(dispatched.trip.status,'dispatched');
+  assert.equal(dispatched.trip.dispatchItems.length,1);
+  const dispatchReplay=await api(tripPath+'/dispatch',{payload:dispatchPayload,status:200,requestKey:dispatchKey});
+  assert.equal(dispatchReplay.trip.dispatchItems[0].id,dispatched.trip.dispatchItems[0].id);
+  await checkStock(43,9);
+  assert.equal(await balance(),0);
+  const assignment=(await pool.query(
+    'SELECT id FROM logistics.trip_order_assignments WHERE installation_id=$1 AND trip_id=$2 AND delivery_order_id=$3 AND unassigned_at IS NULL',
+    [installationId,trip.id,delivery.id])).rows[0];
+  const issued=(await pool.query(
+    "SELECT line.id,line.issued_base_quantity,line.base_variant_id,line.inventory_movement_line_id,d.sales_order_line_id FROM sales.delivery_order_inventory_issue_lines line JOIN sales.delivery_order_inventory_issues issue ON issue.installation_id=line.installation_id AND issue.id=line.issue_id JOIN sales.delivery_order_lines d ON d.installation_id=line.installation_id AND d.id=line.delivery_order_line_id WHERE line.installation_id=$1 AND issue.delivery_order_id=$2 AND issue.status='POSTED'",
+    [installationId,delivery.id])).rows;
+  assert.equal(issued.length,4);
+  assert.deepEqual(new Set(issued.map(row=>row.sales_order_line_id)),new Set(salesLines.keys()));
+  const issueLine=issued.find(row=>row.sales_order_line_id===carton.id);
+  assert.equal(Number(issueLine.issued_base_quantity),60);
+  const attemptPayload={result:'delivered_partial',attemptedAt:'2026-12-05T03:00:00Z',
+    lines:issued.map(row=>({inventoryIssueLineId:row.id,deliveredBaseQuantity:String(Number(row.issued_base_quantity)-(row.id===issueLine.id?30:0))}))};
+  const attemptKey=key('attempt');
+  const attemptArgs={adapter:pool,requestContext:driver(attemptPayload.attemptedAt),tripId:trip.id,assignmentId:assignment.id,payload:attemptPayload,idempotencyKey:attemptKey};
+  const attempt=await check(recordDriverDeliveryAttempt(attemptArgs));
+  assert.equal(attempt.attempt.result,'delivered_partial');
+  assert.equal((await check(recordDriverDeliveryAttempt(attemptArgs))).attempt.id,attempt.attempt.id);
+  const receivableLines=(await pool.query(
+    "SELECT d.id AS document_id,d.original_amount,d.remaining_amount,l.sales_order_line_id,l.inventory_issue_line_id,l.accepted_base_quantity,l.gross_amount,l.discount_amount,l.tax_amount,l.line_amount FROM accounting.receivable_documents d JOIN accounting.receivable_document_lines l ON l.installation_id=d.installation_id AND l.receivable_document_id=d.id WHERE d.installation_id=$1 AND d.source_document_type='DELIVERY_ATTEMPT' AND d.source_document_id=$2",
+    [installationId,attempt.attempt.id])).rows;
+  assert.equal(receivableLines.length,4);
+  let due=0;
+  for(const row of receivableLines){
+    const original=salesLines.get(row.sales_order_line_id);
+    const fraction=original.id===carton.id?0.5:1;
+    assert.deepEqual([Number(row.accepted_base_quantity),Number(row.gross_amount),Number(row.discount_amount),Number(row.tax_amount),Number(row.line_amount)],
+      [Number(original.baseQuantity)*fraction,Number(original.lineSubtotal)*fraction,Number(original.discountAmount)*fraction,Number(original.taxAmount)*fraction,Number(original.lineTotal)*fraction]);
+    due+=Number(row.line_amount);
+  }
+  assert.equal(due,Number(version.total)-Number(carton.lineTotal)/2);
+  assert.ok(receivableLines.every(row=>Number(row.original_amount)===due&&Number(row.remaining_amount)===due));
+  assert.equal(await balance(),due);
+  // Incomplete delivery is not a completed sale for the unaccepted stock.
+  const returnPath='/api/delivery-orders/customer-returns';
+  const returnLine=quantity=>({issueLineId:issueLine.id,quantity:String(quantity),reasonCode:'OTHER',reasonNote:'Kiểm thử hàng khách đã nhận'});
+  const available=await api(returnPath+'/eligibility?deliveryOrderId='+delivery.id);
+  assert.equal(Number(available.find(row=>row.issueLineId===issueLine.id).availableReturnBaseQuantity),30);
+  await api(returnPath,{payload:{lines:[returnLine(31)]},status:409,errorCode:'CUSTOMER_RETURN_QUANTITY_CONFLICT'});
+  const closePayload={closedAt:'2026-12-05T05:00:00Z',note:'Kiểm thử đối soát'};
+  const closeArgs={adapter:pool,requestContext:company(closePayload.closedAt),tripId:trip.id,idempotencyKey:key('close'),payload:closePayload};
+  assert.equal((await closeReconciledTrip(closeArgs)).code,'TRIP_CLOSE_UNRECONCILED_STOCK');
+  const returnPayload={receivedAt:'2026-12-05T04:00:00Z',note:'Kho nhận lại hàng chưa giao',lines:[{inventoryIssueLineId:issueLine.id,returnedBaseQuantity:'30'}]};
+  const tripReturnArgs={adapter:pool,requestContext:company(returnPayload.receivedAt),tripId:trip.id,idempotencyKey:key('return'),payload:returnPayload};
+  const returned=await check(receiveTripReturn(tripReturnArgs));
+  assert.equal((await check(receiveTripReturn(tripReturnArgs))).receiptId,returned.receiptId);
+  await checkStock(73,9);
+  assert.equal(await balance(),due);
+
+  // Driver collects precisely the accepted sale; cash custody handover and
+  // accounting acceptance must not create another payment or change AR.
+  const collectionAt='2026-12-05T04:10:00Z';
+  const collectionArgs={requestContext:driver(collectionAt),tripId:trip.id,assignmentId:assignment.id,idempotencyKey:key('cod'),
+    payload:{collectionMethod:'CASH',receivedAmount:String(due),collectedAt:collectionAt}};
+  const collected=await check(transact(client=>recordCodCollection(client,collectionArgs)));
+  assert.equal(collected.collection.collectionStatus,'collected_full');
+  assert.equal(Number(collected.collection.expectedAmount),due);
+  assert.equal(Number(collected.collection.custodyRemainingAmount),due);
+  assert.ok(collected.collection.paymentDocumentId);
+  const collectedReplay=await check(transact(client=>recordCodCollection(client,collectionArgs)));
+  assert.equal(collectedReplay.collection.id,collected.collection.id);
+  assert.equal(collectedReplay.replayed,true);
+  assert.equal(await balance(),0);
+  const handoverAt='2026-12-05T04:20:00Z';
+  const handoverArgs={requestContext:driver(handoverAt),tripId:trip.id,idempotencyKey:key('handover'),payload:{handedOverAt:handoverAt,lines:[{collectionId:collected.collection.id,amount:String(due)}]}};
+  const handed=await check(transact(client=>createCodHandover(client,handoverArgs)));
+  assert.equal(Number(handed.handover.handedOverTotal),due);
+  assert.equal((await check(transact(client=>createCodHandover(client,handoverArgs)))).handover.id,handed.handover.id);
+  const acceptanceAt='2026-12-05T04:30:00Z';
+  const acceptanceArgs={requestContext:company(acceptanceAt),handoverId:handed.handover.id,idempotencyKey:key('accept'),payload:{acceptedAmount:String(due),acceptedAt:acceptanceAt}};
+  const accepted=await check(transact(client=>acceptCodHandover(client,acceptanceArgs)));
+  assert.equal(accepted.handover.acceptance.reconciliationStatus,'reconciled');
+  assert.equal((await check(transact(client=>acceptCodHandover(client,acceptanceArgs)))).handover.acceptance.id,accepted.handover.acceptance.id);
+  const overview=await check(getDriverCodOverview(pool,{requestContext:driver(acceptanceAt),tripId:trip.id}));
+  assert.equal(Number(overview.trip.custodyTotal),0);
+  assert.equal(await balance(),0);
+  assert.equal((await check(closeReconciledTrip({...closeArgs,idempotencyKey:key('closed')}))).trip.status,'closed');
+
+  // Post-sale customer return is different from the 30 unsold units already
+  // received by the warehouse. Refund against the posted credit only.
+  const draft=(await api(returnPath,{payload:{lines:[returnLine(15)]}})).customerReturn;
+  const received=(await api(returnPath+'/'+draft.id+'/receive',{payload:{documentDate:'2026-12-05',expectedRevision:draft.revision,
+    lines:draft.lines.map(row=>({customerReturnLineId:row.id,acceptedQuantity:row.requestedBaseQuantity}))}})).customerReturn;
+  assert.equal(received.status,'received');
+  const credit=(await pool.query(
+    "SELECT d.id,d.original_amount,d.remaining_amount,a.accepted_base_quantity,a.adjustment_amount FROM accounting.customer_return_adjustment_lines a JOIN accounting.receivable_documents d ON d.installation_id=a.installation_id AND d.id=a.adjustment_receivable_document_id WHERE a.installation_id=$1 AND a.customer_return_id=$2",
+    [installationId,received.id])).rows;
+  assert.equal(credit.length,1);
+  const creditAmount=Number(carton.lineTotal)/4;
+  assert.deepEqual([Number(credit[0].original_amount),Number(credit[0].remaining_amount),Number(credit[0].accepted_base_quantity),Number(credit[0].adjustment_amount)],[creditAmount,creditAmount,15,creditAmount]);
+  await checkStock(88,9);
+  assert.equal(await balance(),-creditAmount);
+  assert.equal(Number((await api(returnPath+'/eligibility?deliveryOrderId='+delivery.id)).find(row=>row.issueLineId===issueLine.id).availableReturnBaseQuantity),15);
+  await api(returnPath,{payload:{lines:[returnLine(16)]},status:409,errorCode:'CUSTOMER_RETURN_QUANTITY_CONFLICT'});
+  const refundPayload={sourceCreditDocumentId:credit[0].id,amount:String(creditAmount),refundMethod:'CASH',destinationReference:'Khách nhận tiền tại quầy',reason:'Hoàn tiền hàng đã trả',refundDate:'2026-12-05'};
+  await api('/api/customer-refunds',{payload:{...refundPayload,amount:String(creditAmount+1)},status:409,errorCode:'REFUND_EXCEEDS_AVAILABLE_CREDIT'});
+  const refundKey=key('refund');
+  const refunded=await api('/api/customer-refunds',{payload:refundPayload,requestKey:refundKey});
+  assert.equal(refunded.sourceCreditDocumentId,credit[0].id);
+  assert.equal(Number(refunded.amount),creditAmount);
+  assert.equal((await api('/api/customer-refunds',{payload:refundPayload,requestKey:refundKey})).id,refunded.id);
+  assert.equal(await balance(),0);
+  const reversed=await api('/api/customer-refunds/'+refunded.id+'/reverse',{payload:{reason:'Kiểm thử đảo hoàn tiền',reversedAt:'2026-12-05T06:00:00Z'},status:200});
+  assert.equal(reversed.status,'reversed');
+  assert.equal(await balance(),-creditAmount);
+  const restored=await api('/api/customer-refunds',{payload:refundPayload});
+  assert.notEqual(restored.id,refunded.id);
+  assert.equal(await balance(),0);
+  await checkStock(88,9);
 }
 
 test('combo commercial facts reconcile integer unit-price rounding, tax and overflow',()=>{
@@ -885,6 +1078,7 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       await verifyComboPickupLifecycle({pool,config,server,f,order:pickup.salesOrder});
       assert.equal((await quote(f.warehouseId)).preview.availableBundles,'1');
       await verifyComboDirectLifecycle({pool,config,f,draftCtx,transact,comboId:id,fullPayload});
+      await verifyComboTripLifecycle({pool,config,server,f,draftCtx,transact,fullPayload});
     } finally {
       if(lotBFlag===undefined)delete process.env.NPP_COMBO_LOT_B_PREVIEW; else process.env.NPP_COMBO_LOT_B_PREVIEW=lotBFlag;
       if(lotCFlag===undefined)delete process.env.NPP_COMBO_LOT_C_PREVIEW; else process.env.NPP_COMBO_LOT_C_PREVIEW=lotCFlag;

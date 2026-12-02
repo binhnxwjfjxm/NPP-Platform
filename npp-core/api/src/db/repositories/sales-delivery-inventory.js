@@ -526,7 +526,7 @@ export async function listReturnEligibility(client, {
             delivery_line.unit_code_snapshot,
             issue_line.issued_base_quantity,
             COALESCE(returned.claimed_base_quantity, 0) AS claimed_return_base_quantity,
-            issue_line.issued_base_quantity - COALESCE(returned.claimed_base_quantity, 0)
+            sold.accepted_base_quantity - COALESCE(returned.claimed_base_quantity, 0)
               AS available_return_base_quantity
        FROM sales.delivery_order_inventory_issue_lines issue_line
        JOIN sales.delivery_order_inventory_issues issue
@@ -549,6 +549,18 @@ export async function listReturnEligibility(client, {
        LEFT JOIN inventory.inventory_lots lot
          ON lot.installation_id = issue_line.installation_id
         AND lot.id = issue_line.lot_id
+       JOIN LATERAL (
+         SELECT sum(receivable_line.accepted_base_quantity) AS accepted_base_quantity
+           FROM accounting.receivable_document_lines receivable_line
+           JOIN accounting.receivable_documents receivable_document
+             ON receivable_document.installation_id = receivable_line.installation_id
+            AND receivable_document.id = receivable_line.receivable_document_id
+          WHERE receivable_line.installation_id = issue_line.installation_id
+            AND receivable_line.inventory_issue_line_id = issue_line.id
+            AND receivable_document.direction = 'DEBIT'
+            AND receivable_document.document_type IN ('SALE_DELIVERY', 'SALE_PICKUP')
+            AND receivable_document.status <> 'reversed'
+       ) sold ON sold.accepted_base_quantity <= issue_line.issued_base_quantity
        LEFT JOIN LATERAL (
          SELECT sum(CASE
            WHEN header.status = 'received' THEN COALESCE(receipt.accepted_base_quantity, 0)
@@ -568,7 +580,7 @@ export async function listReturnEligibility(client, {
       WHERE issue_line.installation_id = $1
         AND issue_line.warehouse_id = ANY($2::uuid[])
         AND ($3::uuid IS NULL OR issue.delivery_order_id = $3)
-        AND issue_line.issued_base_quantity > COALESCE(returned.claimed_base_quantity, 0)
+        AND sold.accepted_base_quantity > COALESCE(returned.claimed_base_quantity, 0)
       ORDER BY issue.posted_at DESC, delivery_order.delivery_order_number, delivery_line.line_number
       LIMIT $4 OFFSET $5`,
     [installationId, warehouseIds, deliveryOrderId, limit, offset],
