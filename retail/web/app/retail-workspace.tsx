@@ -3,7 +3,7 @@ import { createIdempotencyKey } from '@npp/contracts';
 import { clearRetailLocalDraft, readRetailLocalDraft, writeRetailLocalDraft, validRetailDraftIdentity, type RetailLocalDraft } from '../lib/retail-local-draft';
 import { enqueueRetailDraftIntent, readRetailDraftIntent, updateRetailDraftIntent, validRetailDraftIntent, type RetailDraftIntent } from '../lib/retail-draft-outbox';
 import { activeDraftRevision, retailSavedCartMatches, draftMatchesRetailContext, draftMatchesQueuedIntent, projectedRetailDraftTotal, sameSavedDraft } from '../lib/retail-order-consistency.mjs';
-import { retailComboContextKey, retailComboQuoteCurrent, retailComboSelection, currentRetailOrderVersion, splitRetailSavedVersion, comboCartFromSavedGroup, matchRetailComboGroups, rebaseRetailComboCart, type RetailComboCartFacts, type RetailSavedComboGroup } from '../lib/retail-combo-cart.mjs';
+import { retailComboContextKey, retailComboQuoteCurrent, retailComboSelection, currentRetailOrderVersion, splitRetailSavedVersion, comboCartFromSavedGroup, matchRetailComboGroups, rebaseRetailComboCart, retailComboStockStatus, retailReceiptLines, type RetailComboStockStatus, type RetailComboCartFacts, type RetailSavedComboGroup } from '../lib/retail-combo-cart.mjs';
 import { RetailComboPicker, type RetailComboOption } from './retail-combo-picker';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { PrinterSettingsPanel } from './printer-settings-panel';
@@ -103,6 +103,7 @@ type Order = {
         versionNumber: string;
         revision: string;
         status?: string;
+        total?: string;
         lines?: OrderLine[];
         comboGroups?: RetailSavedComboGroup[];
         comboSnapshotInvalid?: boolean;
@@ -116,11 +117,14 @@ type CartLine = Product & {
 };
 type Availability = {
     variantId: string;
+    salesOrderLineId?: string;
+    comboCheckoutStock?: { revision: string; status: RetailComboStockStatus };
     availabilityStatus: 'AVAILABLE' | 'UNAVAILABLE' | 'NOT_APPLICABLE';
     availableQuantity: string | null;
 };
 type Bootstrap = {
     comboPreviewEnabled?: boolean;
+    comboCheckoutPreviewEnabled?: boolean;
     settings: {
         defaultTaxMode: 'EXCLUSIVE' | 'INCLUSIVE';
         defaultTaxRate: string;
@@ -449,6 +453,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     const [available, setAvailable] = useState<Availability[]>([]);
     const [availabilityLoading, setAvailabilityLoading] = useState(false);
     const [availabilityError, setAvailabilityError] = useState<string | null>(null);
+    const [comboStock, setComboStock] = useState<{key: string; status: RetailComboStockStatus; message?: string} | null>(null);
     const [availabilityRetryEpoch, setAvailabilityRetryEpoch] = useState(0);
     const [open, setOpen] = useState(false);
     const [search, setSearch] = useState('');
@@ -1639,6 +1644,21 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         && draftSyncInFlight.current === null
         && !draftSyncPending.current
         && isSavedCartCurrent(order));
+    const comboCheckoutLocked = hasCombo && !boot?.comboCheckoutPreviewEnabled;
+    const comboPrintLocked = hasCombo && !boot?.comboPreviewEnabled;
+    const comboStockKey = hasCombo && syncedDraft && order?.status === 'draft' && boot?.comboCheckoutPreviewEnabled
+        ? JSON.stringify([order.id, order.revision, availabilityRetryEpoch]) : '';
+    useEffect(() => {
+        if (!comboStockKey || !order) { setComboStock(null); return; }
+        const controller = new AbortController();
+        const source = order;
+        void api<Availability[]>(`/api/retail/orders/${source.id}/availability`, { signal: controller.signal }).then(rows => {
+            if (!controller.signal.aborted) setComboStock({ key: comboStockKey, status: retailComboStockStatus(source, rows) });
+        }).catch((reason: unknown) => {
+            if (!controller.signal.aborted) setComboStock({ key: comboStockKey, status: 'UNAVAILABLE', message: errorMessage(reason, 'Chưa kiểm tra được tổng nhu cầu kho của đơn combo.') });
+        });
+        return () => controller.abort();
+    }, [comboStockKey]);
     const totalLabel = editingDraft
         ? hasCombo && !syncedDraft && (!comboQuoteReady || documentDiscountMode !== 'NONE') ? 'Chờ Công Ty tính' : money.format(cart.length ? (syncedDraft ? total : projectedGrandTotal) : 0)
         : money.format(total);
@@ -1685,9 +1705,19 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     const recentOrders = [...orders].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt)).slice(0, 4);
     const stockRows = editingDraft ? cart.filter(line => !line.combo).map((line) => ({ variantId: line.id, quantity: line.quantity, name: line.productName })) : lineItems.map((line) => ({ variantId: line.variantId, quantity: line.quantity, name: line.itemName }));
     const shortageRows = stockRows.filter((line) => isShortage(byVariant.get(line.variantId), line.quantity));
-    const stockGatePending = Boolean(order && !['closed', 'cancelled'].includes(order.status)
-        && (availabilityLoading || (!availabilityError && stockRows.some((line) => !byVariant.has(line.variantId)))));
-    const stockGateError = Boolean(order && !['closed', 'cancelled'].includes(order.status) && availabilityError);
+    const comboStockCurrent = comboStock?.key === comboStockKey ? comboStock : null;
+    const comboStockError = comboStockKey && comboStockCurrent?.status === 'UNAVAILABLE'
+        ? comboStockCurrent.message ?? 'Chưa xác minh được tổng nhu cầu kho của đơn combo.' : null;
+    const comboStockShortage = Boolean(comboStockKey && comboStockCurrent?.status === 'SHORTAGE');
+    // Draft combo uses the aggregate canonical check (all physical members
+    // plus loose rows), never the independent per-SKU hints. Confirmed combo
+    // uses the locked canonical issue transaction, not a duplicate-SKU map.
+    const stockGatePending = hasCombo
+        ? Boolean(comboStockKey && !comboStockCurrent)
+        : Boolean(order && !['closed', 'cancelled'].includes(order.status)
+            && (availabilityLoading || (!availabilityError && stockRows.some((line) => !byVariant.has(line.variantId)))));
+    const stockGateError = hasCombo ? Boolean(comboStockError)
+        : Boolean(order && !['closed', 'cancelled'].includes(order.status) && availabilityError);
     const pricePreviewFailed = cart.some((line) =>
         priceFailures[line.id]?.inputKey === priceInputKey(line.id, line.quantity)
         && priceFailures[line.id]?.code === 'PRICE_PREVIEW_FAILED'
@@ -1695,8 +1725,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     const pickerPricePreviewFailed = open && products.some((product) =>
         priceFailures[product.id]?.inputKey === priceInputKey(product.id, selected.get(product.id)?.quantity ?? '1')
         && priceFailures[product.id]?.code === 'PRICE_PREVIEW_FAILED');
-    const stockBlocked = shortageRows.length > 0 && !canNegativeStockIssue;
-    const stockGateText = shortageRows.length > 0
+    const stockBlocked = (hasCombo ? comboStockShortage : shortageRows.length > 0) && !canNegativeStockIssue;
+    const stockGateText = comboStockShortage ? 'Tổng nhu cầu combo và hàng lẻ vượt Khả dụng của kho. Công Ty sẽ kiểm tra chính sách xuất kho.' : hasCombo ? stockGatePending ? 'Đang kiểm tra tổng nhu cầu kho của đơn combo.' : null : shortageRows.length > 0
         ? canNegativeStockIssue
             ? `Khả dụng chưa đủ: ${shortageRows.map((line) => line.name).join(', ')}. Khi Xuất kho, Công Ty sẽ kiểm tra quyền xuất vượt tồn và chính sách kho.`
             : `Chưa đủ Khả dụng: ${shortageRows.map((line) => line.name).join(', ')}.`
@@ -1705,6 +1735,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     const showPrintLineTable = SALES_ORDER_PRINT_LINE_FIELDS.some((key) => visiblePrintFields.has(key));
     const showPrintProductColumn = visiblePrintFields.has('line_item') || visiblePrintFields.has('line_sku');
     const printOrder = printSourceOrder ?? order;
+    const printLines = retailReceiptLines(printOrder) ?? [];
     // Both order details and order history already use this single print preview.
     // Capture the existing document once, ahead of the user's gesture, so iOS
     // can open its native file Share Sheet immediately when the icon is tapped.
@@ -1915,7 +1946,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     }
     function assertStockGate(actionLabel: string) {
         if (stockGateError) {
-            setError(`${availabilityError} Hãy bấm Thử lại tồn kho trước khi ${actionLabel.toLowerCase()}.`);
+            setError(`${comboStockError ?? availabilityError} Hãy bấm Thử lại tồn kho trước khi ${actionLabel.toLowerCase()}.`);
             return false;
         }
         if (stockGatePending) {
@@ -2093,7 +2124,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     }
     async function checkout() {
         if (!order || checkoutLockRef.current || busy !== null) return;
-        if (hasCombo) { setError('Đơn combo đang thử nghiệm; chưa mở thanh toán.'); return; }
+        if (comboCheckoutLocked) { setError('Đơn combo đang thử nghiệm; chưa mở thanh toán.'); return; }
         if (draftOutboxRef.current || deviceDraftHold) {
             setError('Đơn vẫn đang chờ đồng bộ Công Ty. Chưa thể chốt, xuất kho hoặc thanh toán.');
             return;
@@ -2126,6 +2157,11 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
                     || latest.revision !== current.revision || !isSavedCartCurrent(latest)) {
                     throw new Error('Đơn đã thay đổi hoặc chưa lưu đủ SKU/số lượng/giá. Chưa chốt đơn; hãy kiểm tra và lưu lại.');
                 }
+                if (savedOrderHasCombo(latest)) {
+                    const stock = retailComboStockStatus(latest, await api<Availability[]>(`/api/retail/orders/${latest.id}/availability`));
+                    if (stock === 'UNAVAILABLE' || (stock === 'SHORTAGE' && !canNegativeStockIssue))
+                        throw new Error('Tổng nhu cầu kho của đơn combo chưa đủ hoặc chưa xác minh được. Chưa chốt đơn.');
+                }
                 current = latest;
                 setCheckoutStage('Đang chốt đơn…');
                 const intent = 'current-order';
@@ -2155,6 +2191,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
                 setOrder(current);
             }
             if (current.status === 'confirmed' && STOCK_ISSUED_FULFILLMENT_STATUSES.has(current.fulfillmentStatus)) {
+                if ((hasCombo || savedOrderHasCombo(current)) && ['partially_issued', 'partially_fulfilled'].includes(current.fulfillmentStatus))
+                    throw new Error('Đơn combo chưa xuất kho đầy đủ; chưa thể hoàn thành để thu tiền.');
                 const intent = 'current-order';
                 setCheckoutStage('Đang hoàn thành đơn…');
                 current = await api<Order>(`/api/retail/orders/${current.id}/complete`, {
@@ -2276,6 +2314,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     }
     function buildOrderPrintPayload(sourceOrder: Order, template: PrintTemplate | null, settings: PrinterSettings) {
         const visibleFields = new Set(template?.visibleFieldKeys ?? ['line_no', 'line_item', 'line_quantity', 'line_unit', 'line_unit_price', 'line_total', 'total_total']);
+        const receiptLines = retailReceiptLines(sourceOrder);
+        if (!receiptLines) throw new Error('Dữ liệu phiếu không khớp đơn đã lưu.');
         return buildSalesOrderPrintPayload({
             paper: settings.paper,
             copies: settings.copies,
@@ -2288,7 +2328,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             warehouse: sourceOrder.warehouseName,
             date: dateLabel(sourceOrder.updatedAt),
             visibleFields,
-            lines: linesOf(sourceOrder).map((line) => ({
+            lines: receiptLines.map((line) => ({
                 itemName: line.itemName,
                 sku: line.sku,
                 quantity: formatQuantity(line.quantity),
@@ -2350,6 +2390,9 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         if (!currentVersion || !Array.isArray(currentVersion.lines) || currentVersion.lines.length === 0) {
             throw new Error('Không có dòng hàng của phiên bản đơn đã lưu; chưa thể in phiếu.');
         }
+        if (savedOrderHasCombo(sourceOrder) && !boot?.comboPreviewEnabled)
+            throw new Error('Mẫu phiếu combo chưa được mở.');
+        if (!retailReceiptLines(sourceOrder)) throw new Error('Dữ liệu nhóm hàng hoặc tổng tiền đã lưu không khớp; chưa thể in phiếu.');
         setError(null);
         setPrintSourceOrder(sourceOrder);
         try {
@@ -2382,7 +2425,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     }
     async function openPrintPreview() {
         if (!order || checkoutLockRef.current) return;
-        if (hasCombo) { setError('Mẫu phiếu combo chưa được nghiệm thu.'); return; }
+        if (comboPrintLocked) { setError('Mẫu phiếu combo chưa được mở.'); return; }
         if (order.status === 'draft' && !syncedDraft) {
             setError('Đơn chưa lưu đủ sản phẩm. Hãy kiểm tra việc lưu nháp trước khi in phiếu.');
             return;
@@ -2407,7 +2450,6 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         setError(null);
         try {
             const sourceOrder = await api<Order>(`/api/retail/orders/${id}`);
-            if (savedOrderHasCombo(sourceOrder)) throw new Error('Mẫu phiếu combo chưa được nghiệm thu.');
             await prepareOrderPrint(sourceOrder);
         }
         catch (reason) {
@@ -2681,10 +2723,10 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
             </button>
           </div>
         </> : <div className="order-facts"><span>Khách hàng <strong>{order?.customerName}</strong></span><span>Kho bán <strong>{order?.warehouseName}</strong></span>{order?.note ? <span>Ghi chú <strong>{order.note}</strong></span> : null}</div>}
-        {hasCombo ? <p className="edit-hint">Đơn combo đang thử nghiệm. Có thể lưu nháp; chưa mở thanh toán và in phiếu.</p> : null}
+        {hasCombo ? <p className="edit-hint">{comboCheckoutLocked ? 'Đơn combo đang thử nghiệm. Có thể lưu nháp; chưa mở thanh toán.' : 'Đơn combo thử nghiệm. Công Ty kiểm tra tổng nhu cầu kho và tiền theo đơn đã lưu.'}</p> : null}
         {editPickup ? <p className="edit-hint">Đơn đang được điều chỉnh. Lưu thay đổi sẽ giữ trạng thái Đã chốt.</p> : null}
         {stockGateText ? <p className={`stock-gate ${stockBlocked ? 'blocked' : ''}`} role={stockBlocked ? 'alert' : 'status'}>{stockGateText}</p> : null}
-        {stockGateError ? <p className="stock-gate blocked" role="alert">{availabilityError} <button type="button" onClick={retryAvailability}>Thử lại tồn kho</button></p> : null}
+        {stockGateError ? <p className="stock-gate blocked" role="alert">{comboStockError ?? availabilityError} <button type="button" onClick={retryAvailability}>Thử lại tồn kho</button></p> : null}
         {pricePreviewFailed ? <p className="stock-gate blocked" role="alert">Không tải được giá bán. <button type="button" onClick={retryPriceChecks}>Thử lại giá bán</button></p> : null}
         {draftSaveError && editingDraft ? <p className="stock-gate blocked" role="alert">{draftSaveError} <button type="button" disabled={busy !== null} onClick={() => void retryDraftSave()}>{busy === 'draft-reconcile' ? 'Đang kiểm tra đơn…' : 'Thử lưu lại'}</button></p> : null}
         {editingDraft && cart.length > 0 && syncedDraft ? <p className="stock-gate" role="status">Đã lưu đủ {cart.length} sản phẩm trên Công Ty.</p> : null}
@@ -2721,8 +2763,8 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
         {editPickup ? <button className="primary-action" type="button" disabled={busy !== null || stockBlocked || stockGatePending || stockGateError || !cart.length} onClick={() => void savePickupEdit()}>{busy === 'save' ? 'Đang lưu…' : 'Lưu thay đổi'}</button> : order ? <>
           {canEditPickup ? <button className="secondary-action" type="button" disabled={busy !== null} onClick={beginPickupEdit}>Sửa đơn</button> : null}
           {canCancelCurrentOrder ? <button className="retail-cancel-action" type="button" disabled={busy !== null} onClick={openCancelDialog}>Hủy đơn</button> : null}
-          <button className="secondary-action" type="button" disabled={hasCombo || busy !== null || (order.status === 'draft' && !syncedDraft)} onClick={() => void openPrintPreview()}>{busy === 'print-current' ? 'Đang tải phiếu…' : 'In phiếu'}</button>
-          <button className="primary-action pos-checkout-action" type="button" disabled={hasCombo || busy !== null || order.status === 'cancelled' || (order.status === 'closed' && order.settlementStatus === 'paid') || (editingDraft && !cart.length) || (order.status === 'draft' && (!syncedDraft || Boolean(draftSaveError))) || stockBlocked || stockGatePending || stockGateError || pricePreviewFailed} onClick={() => void checkout()}>{busy === 'checkout' ? 'Đang xử lý…' : order.status === 'draft' && !syncedDraft ? 'Đang lưu đơn…' : order.status === 'cancelled' ? 'Đơn đã hủy' : order.status === 'closed' && order.settlementStatus === 'paid' ? 'Đã thanh toán' : 'Thanh toán'}</button>
+          <button className="secondary-action" type="button" disabled={comboPrintLocked || busy !== null || (order.status === 'draft' && !syncedDraft)} onClick={() => void openPrintPreview()}>{busy === 'print-current' ? 'Đang tải phiếu…' : 'In phiếu'}</button>
+          <button className="primary-action pos-checkout-action" type="button" disabled={comboCheckoutLocked || busy !== null || order.status === 'cancelled' || (order.status === 'closed' && order.settlementStatus === 'paid') || (editingDraft && !cart.length) || (order.status === 'draft' && (!syncedDraft || Boolean(draftSaveError))) || stockBlocked || stockGatePending || stockGateError || pricePreviewFailed} onClick={() => void checkout()}>{busy === 'checkout' ? 'Đang xử lý…' : order.status === 'draft' && !syncedDraft ? 'Đang lưu đơn…' : order.status === 'cancelled' ? 'Đơn đã hủy' : order.status === 'closed' && order.settlementStatus === 'paid' ? 'Đã thanh toán' : 'Thanh toán'}</button>
         </> : cart.length ? <button className="primary-action pos-checkout-action" type="button" disabled>{pricePreviewFailed ? 'Chưa tải được giá' : 'Đang chuẩn bị đơn…'}</button> : <button className="primary-action pos-checkout-action" type="button" disabled>Thanh toán</button>}
       </section>
     </> : null}
@@ -2792,7 +2834,7 @@ export default function RetailWorkspace({ activeTab, onTabChange }: RetailWorksp
     </section> : null}
     {scannerOpen ? <section className="dialog-backdrop" role="dialog" aria-modal="true"><div className="scanner-dialog sheet-enter"><header><div><p className="section-kicker">QUÉT MÃ</p><h2>Đưa mã vào khung hình</h2></div><button className="text-action" type="button" onClick={() => setScannerOpen(false)}>Đóng</button></header>{scannerMessage ? <p className="notice error">{scannerMessage}</p> : <video className="scanner-video" ref={videoRef} autoPlay muted playsInline/>}</div></section> : null}
     {payment ? <section className="dialog-backdrop payment-screen" role="dialog" aria-modal="true"><div className="payment-dialog sheet-enter lot7-payment"><header><button className="round-icon" type="button" onClick={() => setPayment(false)}>‹</button><div><p className="section-kicker">THANH TOÁN</p><h2>Thu tiền / Nợ</h2></div><span /></header><div className="payment-summary"><span>Tổng thanh toán</span><strong>{money.format(Number(order?.receivableRemainingAmount ?? total))}</strong><div className="payment-balance"><span>Đã thu</span><b>{money.format(Math.max(0, total - Number(order?.receivableRemainingAmount ?? total)))}</b><span>Còn lại</span><b>{money.format(Number(order?.receivableRemainingAmount ?? total))}</b></div></div><div className="payment-methods"><button type="button" className={paymentMethod === 'CASH' ? 'active' : ''} onClick={() => setPaymentMethod('CASH')}>Tiền mặt</button><button type="button" className={paymentMethod === 'BANK_TRANSFER' ? 'active' : ''} onClick={() => setPaymentMethod('BANK_TRANSFER')}>Chuyển khoản</button></div><label>Nhập số tiền nhận<input inputMode="numeric" value={paid} onChange={(event) => setPaid(normalizeVndInput(event.target.value))}/></label><div className="payment-footer"><button className="secondary-action" type="button" disabled={busy === 'settlement'} onClick={() => void settle('0')}>Ghi nợ</button><button className="primary-action" type="button" disabled={busy === 'settlement' || !paid.trim()} onClick={() => void settle()}>{busy === 'settlement' ? 'Đang ghi nhận…' : 'Hoàn tất thu tiền'}</button></div></div></section> : null}
-    {printOpen && printOrder ? <section className={`print-screen paper-${printPaperClass(printPaper)}`} role="dialog" aria-modal="true"><div className="print-toolbar"><button className="round-icon" type="button" onClick={() => { setPrintOpen(false); setPrintSourceOrder(null); }}>‹</button><div><h2>Xem trước phiếu</h2><small>{printTemplate?.name ?? 'Mẫu phiếu'}</small></div><div className="print-toolbar-actions"><button className="receipt-share-action" type="button" aria-label="Chia sẻ phiếu dưới dạng ảnh" title={receiptImageError ?? (receiptImagePending ? 'Đang chuẩn bị phiếu dạng ảnh' : 'Chia sẻ phiếu')} disabled={receiptImagePending} onClick={() => void sharePrintReceipt()}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="5" y="8" width="14" height="13" rx="2"/><path d="M12 16V3m-4 4 4-4 4 4"/></svg></button><button className="primary-action" type="button" onClick={() => void printNow()}>In</button></div></div>{receiptImageError ? <p className="receipt-share-error" role="alert">{receiptImageError}</p> : null}<div className="print-paper-picker"><label>Khổ in<select value={printPaper} onChange={(event) => changePaper(event.target.value as PrintPaper)}><option value="A4">A4</option><option value="A5">A5</option><option value="80mm">80 mm</option><option value="58mm">58 mm</option></select></label><p>{printerSettings.method === 'DIRECT_WIFI' && printerSettings.profile ? `Máy mặc định: ${printerSettings.profile.name}.` : 'Khi bấm In, chọn máy in trong giao diện in của điện thoại.'}</p></div><article ref={receiptDocumentRef} className="print-document" style={{ '--retail-print-font-scale': String(normalizePrintFontSizePercent(printTemplate?.fontSizePercent) / 100) } as CSSProperties}><header>{printTemplate?.heading ? <p>{printTemplate.heading}</p> : null}<h1>{printTemplate?.title ?? printTemplate?.name ?? 'Đơn bán hàng'}</h1>{printTemplate?.subtitle ? <p>{printTemplate.subtitle}</p> : null}<small>{printOrder.number ?? 'Đơn bán hàng'}</small></header><div className="print-meta">{visiblePrintFields.has('customer') ? <p><span>Khách hàng</span><strong>{printOrder.customerName}</strong></p> : null}{visiblePrintFields.has('warehouse') ? <p><span>Kho bán</span><strong>{printOrder.warehouseName}</strong></p> : null}{visiblePrintFields.has('document_date') ? <p><span>Ngày</span><strong>{dateLabel(printOrder.updatedAt)}</strong></p> : null}</div>{showPrintLineTable ? <table><thead><tr>{visiblePrintFields.has('line_no') ? <th>STT</th> : null}{showPrintProductColumn ? <th>{visiblePrintFields.has('line_item') ? 'Sản phẩm' : 'SKU'}</th> : null}{visiblePrintFields.has('line_quantity') ? <th>SL</th> : null}{visiblePrintFields.has('line_unit') ? <th>ĐVT</th> : null}{visiblePrintFields.has('line_unit_price') ? <th>Đơn giá</th> : null}{visiblePrintFields.has('line_total') ? <th>Thành tiền</th> : null}</tr></thead><tbody>{linesOf(printOrder).map((line, index) => <tr key={line.id}>{visiblePrintFields.has('line_no') ? <td>{index + 1}</td> : null}{showPrintProductColumn ? <td>{visiblePrintFields.has('line_item') ? <strong>{line.itemName}</strong> : null}{visiblePrintFields.has('line_sku') ? <small>{line.sku}</small> : null}</td> : null}{visiblePrintFields.has('line_quantity') ? <td>{formatQuantity(line.quantity)}</td> : null}{visiblePrintFields.has('line_unit') ? <td>{displayUnit(line.unitName, line.unitCode)}</td> : null}{visiblePrintFields.has('line_unit_price') ? <td>{money.format(Number(line.unitPrice))}</td> : null}{visiblePrintFields.has('line_total') ? <td className="print-money-value">{money.format(Number(line.lineTotal))}</td> : null}</tr>)}</tbody></table> : null}<footer>{visiblePrintFields.has('total_total') ? <p className="print-grand-total"><span>Tổng cộng</span><strong>{money.format(Number(printOrder.total))}</strong></p> : null}{visiblePrintFields.has('note') ? <p className="print-note"><span>Ghi chú</span><strong>{printOrder.note?.trim() || '—'}</strong></p> : null}{visiblePrintFields.has('signatures') ? <div className="print-signatures"><span>Người lập</span><span>Khách hàng</span></div> : null}</footer></article></section> : null}
+    {printOpen && printOrder ? <section className={`print-screen paper-${printPaperClass(printPaper)}`} role="dialog" aria-modal="true"><div className="print-toolbar"><button className="round-icon" type="button" onClick={() => { setPrintOpen(false); setPrintSourceOrder(null); }}>‹</button><div><h2>Xem trước phiếu</h2><small>{printTemplate?.name ?? 'Mẫu phiếu'}</small></div><div className="print-toolbar-actions"><button className="receipt-share-action" type="button" aria-label="Chia sẻ phiếu dưới dạng ảnh" title={receiptImageError ?? (receiptImagePending ? 'Đang chuẩn bị phiếu dạng ảnh' : 'Chia sẻ phiếu')} disabled={receiptImagePending} onClick={() => void sharePrintReceipt()}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="5" y="8" width="14" height="13" rx="2"/><path d="M12 16V3m-4 4 4-4 4 4"/></svg></button><button className="primary-action" type="button" onClick={() => void printNow()}>In</button></div></div>{receiptImageError ? <p className="receipt-share-error" role="alert">{receiptImageError}</p> : null}<div className="print-paper-picker"><label>Khổ in<select value={printPaper} onChange={(event) => changePaper(event.target.value as PrintPaper)}><option value="A4">A4</option><option value="A5">A5</option><option value="80mm">80 mm</option><option value="58mm">58 mm</option></select></label><p>{printerSettings.method === 'DIRECT_WIFI' && printerSettings.profile ? `Máy mặc định: ${printerSettings.profile.name}.` : 'Khi bấm In, chọn máy in trong giao diện in của điện thoại.'}</p></div><article ref={receiptDocumentRef} className="print-document" style={{ '--retail-print-font-scale': String(normalizePrintFontSizePercent(printTemplate?.fontSizePercent) / 100) } as CSSProperties}><header>{printTemplate?.heading ? <p>{printTemplate.heading}</p> : null}<h1>{printTemplate?.title ?? printTemplate?.name ?? 'Đơn bán hàng'}</h1>{printTemplate?.subtitle ? <p>{printTemplate.subtitle}</p> : null}<small>{printOrder.number ?? 'Đơn bán hàng'}</small></header><div className="print-meta">{visiblePrintFields.has('customer') ? <p><span>Khách hàng</span><strong>{printOrder.customerName}</strong></p> : null}{visiblePrintFields.has('warehouse') ? <p><span>Kho bán</span><strong>{printOrder.warehouseName}</strong></p> : null}{visiblePrintFields.has('document_date') ? <p><span>Ngày</span><strong>{dateLabel(printOrder.updatedAt)}</strong></p> : null}</div>{showPrintLineTable ? <table><thead><tr>{visiblePrintFields.has('line_no') ? <th>STT</th> : null}{showPrintProductColumn ? <th>{visiblePrintFields.has('line_item') ? 'Sản phẩm' : 'SKU'}</th> : null}{visiblePrintFields.has('line_quantity') ? <th>SL</th> : null}{visiblePrintFields.has('line_unit') ? <th>ĐVT</th> : null}{visiblePrintFields.has('line_unit_price') ? <th>Đơn giá</th> : null}{visiblePrintFields.has('line_total') ? <th>Thành tiền</th> : null}</tr></thead><tbody>{printLines.map((line, index) => <tr key={line.id}>{visiblePrintFields.has('line_no') ? <td>{index + 1}</td> : null}{showPrintProductColumn ? <td>{visiblePrintFields.has('line_item') ? <strong>{line.itemName}</strong> : null}{visiblePrintFields.has('line_sku') ? <small>{line.sku}</small> : null}</td> : null}{visiblePrintFields.has('line_quantity') ? <td>{formatQuantity(line.quantity)}</td> : null}{visiblePrintFields.has('line_unit') ? <td>{displayUnit(line.unitName, line.unitCode)}</td> : null}{visiblePrintFields.has('line_unit_price') ? <td>{money.format(Number(line.unitPrice))}</td> : null}{visiblePrintFields.has('line_total') ? <td className="print-money-value">{money.format(Number(line.lineTotal))}</td> : null}</tr>)}</tbody></table> : null}<footer>{visiblePrintFields.has('total_total') ? <p className="print-grand-total"><span>Tổng cộng</span><strong>{money.format(Number(printOrder.total))}</strong></p> : null}{visiblePrintFields.has('note') ? <p className="print-note"><span>Ghi chú</span><strong>{printOrder.note?.trim() || '—'}</strong></p> : null}{visiblePrintFields.has('signatures') ? <div className="print-signatures"><span>Người lập</span><span>Khách hàng</span></div> : null}</footer></article></section> : null}
   </main>
   </>;
 }

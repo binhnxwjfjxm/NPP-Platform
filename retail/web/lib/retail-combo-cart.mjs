@@ -170,3 +170,72 @@ export function retailComboPayloadMatchesCart(payload, snapshot) {
     return true;
   });
 }
+
+
+// Verify the complete canonical line set and order revision before using
+// the aggregate stock hint. Never accept a stale per-SKU preview.
+export function retailComboStockStatus(order, rows) {
+  const version = currentRetailOrderVersion(order);
+  const split = version && splitRetailSavedVersion(version);
+  if (!split || !split.groups.length || !Array.isArray(rows)
+    || rows.length !== version.lines.length) return 'UNAVAILABLE';
+  const ids = new Set(version.lines.map(line => line.id));
+  let status;
+  for (const row of rows) {
+    if (!ids.delete(row?.salesOrderLineId)) return 'UNAVAILABLE';
+    const fact = row.comboCheckoutStock;
+    if (!fact || fact.revision !== String(order.revision)
+      || !['READY', 'SHORTAGE', 'UNAVAILABLE'].includes(fact.status)
+      || (status !== undefined && fact.status !== status)) return 'UNAVAILABLE';
+    status = fact.status;
+  }
+  return ids.size === 0 && status ? status : 'UNAVAILABLE';
+}
+
+function storedReceiptVnd(value) {
+  const match = /^(\d{1,19})(?:\.0+)?$/.exec(String(value ?? ''));
+  return match ? BigInt(match[1]) : null;
+}
+
+// Presentation rows ONLY. Never send these to order, stock, or accounting
+// endpoints. The actual group amount is the exact sum of stored member
+// lineTotal (after allocation, discount and tax), not quote totals.
+export function retailReceiptLines(order) {
+  const version = currentRetailOrderVersion(order);
+  if (!version || !Array.isArray(version.lines) || !version.lines.length) return null;
+  const split = splitRetailSavedVersion(version);
+  if (!split) return null;
+  if (!split.groups.length) return version.lines;
+  const byMember = new Map();
+  for (const group of split.groups) {
+    for (const member of group.components) byMember.set(member.lineId, group);
+  }
+  const rows = [];
+  const seen = new Set();
+  let total = 0n;
+  for (const line of version.lines) {
+    const actual = storedReceiptVnd(line.lineTotal);
+    if (actual === null) return null;
+    total += actual;
+    const group = byMember.get(line.id);
+    if (!group) { rows.push(line); continue; }
+    if (seen.has(group.groupId)) continue;
+    seen.add(group.groupId);
+    let groupTotal = 0n;
+    for (const member of group.components) {
+      const stored = version.lines.find(row => row.id === member.lineId);
+      const amount = storedReceiptVnd(stored?.lineTotal);
+      if (amount === null) return null;
+      groupTotal += amount;
+    }
+    rows.push({
+      id: 'combo:' + group.groupId,
+      sku: group.sku, itemName: group.name + (group.taxBasis === 'INCLUSIVE'
+        ? ' (Combo, giá bộ gồm thuế)' : ' (Combo, giá bộ chưa thuế)'),
+      unitCode: '', unitName: group.unitName, quantity: group.bundleCount,
+      unitPrice: group.price.finalUnitPriceMinor, lineTotal: groupTotal.toString(),
+    });
+  }
+  if (storedReceiptVnd(version.total) !== total || storedReceiptVnd(order.total) !== total) return null;
+  return rows;
+}

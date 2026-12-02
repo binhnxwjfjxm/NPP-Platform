@@ -3,6 +3,7 @@ import * as pricingService from './pricing.js';
 import * as systemSalesChannelRepository from '../db/repositories/system-sales-channel.js';
 import { loadDemandHoldAvailability, parseHoldQuantity } from './sales-fulfillment-hold.js';
 import * as fulfillmentRepository from '../db/repositories/sales-fulfillment.js';
+import { hasComboLine } from './sales-order-combo-marker.js';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SCALE = 1_000_000_000_000n;
@@ -53,6 +54,7 @@ async function loadOrderLines(client, { installationId, salesOrderId }) {
   const result = await client.query(
     `SELECT orders.id AS sales_order_id,
             orders.status AS sales_order_status,
+            orders.revision AS order_revision,
             version.warehouse_id,
             line.id AS sales_order_line_id,
             line.line_number,
@@ -61,6 +63,8 @@ async function loadOrderLines(client, { installationId, salesOrderId }) {
             line.item_name_snapshot,
             line.unit_code_snapshot,
             line.conversion_to_base,
+            line.base_quantity,
+            line.pricing_trace_snapshot,
             product.is_inventory_managed,
             demand.id AS fulfillment_demand_id,
             ARRAY(
@@ -413,6 +417,33 @@ export async function previewRetailAvailability(client, {
   return Object.freeze({ ok: true, availability: Object.freeze(availability) });
 }
 
+// Combo and loose rows may share an inventory base, even across different
+// selling units. This is a read-only hint; confirmation/issue still lock
+// and revalidate all canonical stock scopes before any mutation.
+function comboDraftStock(lines, availableByBaseVariant) {
+  if (lines[0]?.sales_order_status !== 'draft' || !lines.some(hasComboLine)) return null;
+  const revision = String(lines[0].order_revision ?? '');
+  const required = new Map();
+  let status = 'READY';
+  for (const line of lines) {
+    if (line.is_inventory_managed === false && !hasComboLine(line)) continue;
+    if (line.is_inventory_managed === false || line.base_variant_ids?.length !== 1
+      || line.fulfillment_demand_id) { status = 'UNAVAILABLE'; break; }
+    const baseId = String(line.base_variant_ids[0]);
+    const quantity = parseHoldQuantity(line.base_quantity);
+    if (quantity === null || quantity <= 0n) { status = 'UNAVAILABLE'; break; }
+    required.set(baseId, (required.get(baseId) ?? 0n) + quantity);
+  }
+  if (status !== 'UNAVAILABLE') {
+    for (const [baseId, quantity] of required) {
+      const available = parseHoldQuantity(availableByBaseVariant.get(baseId) ?? '0');
+      if (available === null) { status = 'UNAVAILABLE'; break; }
+      if (quantity > available) status = 'SHORTAGE';
+    }
+  }
+  if (!/^\d+$/.test(revision)) status = 'UNAVAILABLE';
+  return Object.freeze({ revision, status });
+}
 export async function getRetailOrderAvailability(client, {
   requestContext,
   salesOrderId,
@@ -450,6 +481,7 @@ export async function getRetailOrderAvailability(client, {
     freeAvailabilityRows.map((row) => [String(row.base_variant_id), row.available_quantity]),
   );
 
+  const comboCheckoutStock = comboDraftStock(lines, freeAvailableByBaseVariant);
   const availability = await Promise.all(lines.map(async (line) => {
     const common = {
       salesOrderLineId: line.sales_order_line_id,
@@ -458,6 +490,7 @@ export async function getRetailOrderAvailability(client, {
       sku: line.sku_snapshot,
       itemName: line.item_name_snapshot,
       unitCode: line.unit_code_snapshot,
+      ...(comboCheckoutStock ? { comboCheckoutStock } : {}),
     };
     if (line.is_inventory_managed === false) {
       return Object.freeze({ ...common, availabilityStatus: 'NOT_APPLICABLE', availableQuantity: null });
@@ -488,4 +521,5 @@ export const retailCatalogInternals = Object.freeze({
   loadOrderLines,
   loadVariantAvailabilityInput,
   ensureRetailChannel,
+  comboDraftStock,
 });

@@ -14,3 +14,8 @@ export declare function comboCartFromSavedGroup(group: RetailSavedComboGroup, co
 export declare function matchRetailComboGroups(groups: RetailSavedComboGroup[], cart: {id: string; quantity: string; combo?: RetailComboCartFacts}[]): Map<string, string> | null;
 export declare function rebaseRetailComboCart<T extends {id: string; quantity: string; combo?: RetailComboCartFacts}>(groups: RetailSavedComboGroup[], cart: T[], localContextKey: string, savedContextKey: string): T[];
 export declare function retailComboPayloadMatchesCart(payload: Record<string, unknown>, snapshot: {warehouseId: string; customerMode: string; customerId: string; cart: {id: string; quantity: string; combo?: RetailComboCartFacts}[]}): boolean;
+
+export type RetailComboStockStatus = 'READY' | 'SHORTAGE' | 'UNAVAILABLE';
+export declare function retailComboStockStatus(order: {currentVersionNumber: string; revision: string; versions?: Array<{versionNumber: string; lines?: {id: string}[]; comboGroups?: RetailSavedComboGroup[]; comboSnapshotInvalid?: boolean}>}, rows: unknown): RetailComboStockStatus;
+export type RetailReceiptLine = {id: string; sku: string; itemName: string; unitCode: string; unitName: string; quantity: string; unitPrice: string; lineTotal: string};
+export declare function retailReceiptLines(order: {currentVersionNumber: string; total: string; versions?: Array<{versionNumber: string; total?: string; lines?: RetailReceiptLine[]; comboGroups?: RetailSavedComboGroup[]; comboSnapshotInvalid?: boolean}>} | null | undefined): RetailReceiptLine[] | null;

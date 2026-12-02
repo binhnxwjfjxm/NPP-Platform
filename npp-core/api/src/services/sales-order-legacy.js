@@ -1,5 +1,5 @@
 import { hasComboLine } from './sales-order-combo-marker.js';
-import { comboLifecyclePreviewEnabled, validateComboConfirmation } from './sales-order-combo-draft.js';
+import { comboLifecyclePreviewEnabled, retailComboConfirmationAllowed, validateComboConfirmation } from './sales-order-combo-draft.js';
 import * as repository from '../db/repositories/sales-order.js';
 import * as pricingService from './pricing.js';
 import * as documentNumberRepository from '../db/repositories/document-numbering.js';
@@ -1015,7 +1015,8 @@ export async function confirmSalesOrder(client, { requestContext, id, versionNum
   if (lines.some(hasComboLine)) {
     // Only the commercial wrapper opts into the test-only first confirm.
     // Amendments remain blocked until execution unwind is covered.
-    if (!verifiedCombo || !comboLifecyclePreviewEnabled(requestContext) || loaded.order.status !== 'draft') {
+    if (!verifiedCombo || !comboLifecyclePreviewEnabled(requestContext) || loaded.order.status !== 'draft'
+      || !await retailComboConfirmationAllowed(client, requestContext, version)) {
       return failure('COMBO_CONFIRM_LOCKED','Đơn có combo chưa được phép chốt.');
     }
     const validated = validateComboConfirmation(version,lines);

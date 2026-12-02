@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { retailComboContextKey, retailComboSelection, retailComboPayloadMatchesCart, splitRetailSavedVersion, comboCartFromSavedGroup, matchRetailComboGroups, rebaseRetailComboCart } from '../lib/retail-combo-cart.mjs';
+import { retailComboContextKey, retailComboSelection, retailComboPayloadMatchesCart, splitRetailSavedVersion, comboCartFromSavedGroup, matchRetailComboGroups, rebaseRetailComboCart, retailComboStockStatus, retailReceiptLines } from '../lib/retail-combo-cart.mjs';
 import { retailSavedCartMatches, draftMatchesQueuedIntent, sameSavedDraft } from '../lib/retail-order-consistency.mjs';
 const uuid = n => '10000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const context = { warehouseId: uuid(10), customerMode: 'EXISTING', customerId: uuid(11), documentDiscountMode: 'NONE', documentDiscountValue: '0', policy: 'PREPAID', note: '', documentDiscountReason: '', manualPrices: {} };
@@ -86,4 +86,39 @@ test('Xung đột dùng nhánh rebase riêng, xác thực trước khi bỏ hàn
   assert.match(page, /function prepareLocalComboRebase\(saved: Order\)[\s\S]*?if \(!split\) throw[\s\S]*?rebaseRetailComboCart\(split\.groups, current, comboContextKey, savedKey\)[\s\S]*?setPriceRetryEpoch/);
   assert.match(page, /const rebaseLocal = keepLocal \? prepareLocalComboRebase\(latest\) : null;[\s\S]*?const companyCart = keepLocal \? null : cartFromOrder\(latest\);[\s\S]*?await updateRetailDraftIntent[\s\S]*?if \(keepLocal\) \{\s*rebaseLocal\?\.\(\)/);
   assert.match(page, /if \(alreadySaved\) bindSavedComboCart\(latest, cart\);\s*else prepareLocalComboRebase\(latest\)\(\);/);
+});
+
+test('Kiểm tra tổng tồn combo yêu cầu đúng phiên bản và đầy đủ ID dòng thực tế', () => {
+  const saved={...order,revision:'7'};
+  const rows=version.lines.map(row=>({salesOrderLineId:row.id,variantId:row.variantId,comboCheckoutStock:{revision:'7',status:'SHORTAGE'}}));
+  assert.equal(retailComboStockStatus(saved,rows),'SHORTAGE');
+  assert.equal(retailComboStockStatus(saved,rows.slice(1)),'UNAVAILABLE');
+  assert.equal(retailComboStockStatus({...saved,revision:'8'},rows),'UNAVAILABLE');
+  assert.equal(retailComboStockStatus(saved,[rows[0],rows[0],rows[2]]),'UNAVAILABLE');
+  assert.equal(retailComboStockStatus(saved,rows.map(row=>({...row,comboCheckoutStock:{revision:'7',status:'READY'}}))),'READY');
+  assert.equal(retailComboStockStatus(saved,[rows[0],rows[1],{...rows[2],comboCheckoutStock:{revision:'7',status:'READY'}}]),'UNAVAILABLE');
+});
+test('Phiếu gom combo theo ID nhóm, dùng thành tiền đã lưu sau chiết khấu, không in trùng thành phần', () => {
+  const physical=version.lines.map((row,index)=>({...row,itemName:'SKU thật',sku:'SKU',unitCode:'CT',unitName:'Thùng',lineTotal:['420000.000000','4100000.000000','3990000.000000'][index]}));
+  const saved={...order,total:'8510000.000000',versions:[{...version,lines:physical,total:'8510000.000000'}]};
+  const receipt=retailReceiptLines(saved);
+  assert.equal(receipt.length,3);
+  assert.deepEqual(receipt.map(row=>row.id),[physical[0].id,'combo:'+g1.groupId,'combo:'+g2.groupId]);
+  assert.deepEqual(receipt.slice(1).map(row=>[row.quantity,row.unitPrice,row.lineTotal]),[['1','4190000','4100000'],['1','4190000','3990000']]);
+  assert.equal(receipt.reduce((sum,row)=>sum+Number(row.lineTotal),0),8510000);
+  assert.equal(retailReceiptLines({...saved,total:'8509999'}),null);
+  assert.equal(retailReceiptLines({...saved,currentVersionNumber:'2'}),null);
+  assert.equal(retailReceiptLines({...saved,versions:[{...saved.versions[0],comboSnapshotInvalid:true}]}),null);
+  assert.deepEqual(retailReceiptLines({...saved,versions:[{...saved.versions[0],comboGroups:[]}]}),physical);
+});
+test('Checkout combo kiểm tra toàn bộ đơn lần cuối; in hệ thống và máy in dùng cùng projection', async () => {
+  const {readFile}=await import('node:fs/promises');
+  const page=await readFile(new URL('../app/retail-workspace.tsx',import.meta.url),'utf8');
+  assert.match(page,/if \(savedOrderHasCombo\(latest\)\) \{\s*const stock = retailComboStockStatus\(latest, await api<Availability\[\]>/);
+  assert.match(page,/stock === 'UNAVAILABLE' \|\| \(stock === 'SHORTAGE' && !canNegativeStockIssue\)/);
+  assert.match(page,/if \(\(hasCombo \|\| savedOrderHasCombo\(current\)\) && \['partially_issued', 'partially_fulfilled'\]/);
+  assert.match(page,/const receiptLines = retailReceiptLines\(sourceOrder\)/);
+  assert.match(page,/const printLines = retailReceiptLines\(printOrder\) \?\? \[\]/);
+  assert.match(page,/lines: receiptLines.map/);
+  assert.match(page,/\{printLines.map/);
 });

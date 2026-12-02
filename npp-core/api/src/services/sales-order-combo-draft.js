@@ -36,9 +36,21 @@ function enabled(requestContext) {
 export function comboLifecyclePreviewEnabled(requestContext) {
   return process.env.NODE_ENV === 'test'
     && process.env.NPP_COMBO_LOT_C_PREVIEW === 'true'
-    && enabled(requestContext)
+    && (requestContext?.sourceApp === 'retail-web'
+      ? retailComboPreviewEnabled(requestContext) && process.env.NPP_COMBO_LOT_D_CHECKOUT_PREVIEW === 'true'
+      : enabled(requestContext))
     && ['core.product.read','core.price.read','core.inventory.read','core.sales-order.confirm']
       .every(permission => requestContext.permissions?.includes(permission));
+}
+// The authenticated Retail principal may confirm only its canonical pickup
+// channel. Called with the locked persisted version, never a request body.
+export async function retailComboConfirmationAllowed(client, requestContext, version) {
+  if (requestContext?.sourceApp !== 'retail-web') return true;
+  if (version.delivery_mode !== 'PICKUP') return false;
+  const channel = await getSalesChannelByCode(client, {
+    installationId: requestContext.installationId, code: 'RETAIL',
+  });
+  return channel?.is_active === true && channel.id === version.sales_channel_id;
 }
 function orderContext(payload) {
   const customerMode=String(payload?.customerMode??'EXISTING').toUpperCase();

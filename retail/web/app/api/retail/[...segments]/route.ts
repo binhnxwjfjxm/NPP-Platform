@@ -107,6 +107,7 @@ async function bootstrap(id: string): Promise<GatewayResponse> {
     data: {
       settings: settings.data,
       ...(comboPreviewEnabled() ? { comboPreviewEnabled: true } : {}),
+      ...(comboPreviewEnabled() && process.env.NPP_COMBO_LOT_D_CHECKOUT_PREVIEW === 'true' ? { comboCheckoutPreviewEnabled: true } : {}),
       warehouses: warehouses.data,
       canBrowseCompanyCustomers: customerAccess,
       recentCustomers: customerAccess ? recentCustomersFromOrders(orders.data) : [],

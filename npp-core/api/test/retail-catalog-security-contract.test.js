@@ -236,3 +236,15 @@ test('Mã lỗi HTTP riêng của combo không đổi contract Retail cũ', () =
   assert.equal((route.match(/sendServiceError\(res, result, options, comboStatusFor\)/g) ?? []).length, 1);
   assert.match(route, /sendServiceError\(res, result, options, comboStatusFor\);\s*else sendSuccess\(res, search \? result\.combos : result\.preview/);
 });
+
+test('Tổng nhu cầu combo và hàng lẻ dùng cùng SKU gốc; không cộng khả dụng riêng từng dòng', () => {
+  const {comboDraftStock}=retailCatalogInternals;
+  const shared='base-id';
+  const first={sales_order_status:'draft',order_revision:'4',is_inventory_managed:true,base_variant_ids:[shared],base_quantity:'60',pricing_trace_snapshot:[{kind:'COMBO_COMPONENT_V1'}]};
+  const other={...first,base_quantity:'5'};
+  const loose={...first,base_quantity:'12',pricing_trace_snapshot:[]};
+  assert.deepEqual(comboDraftStock([first,other,loose],new Map([[shared,'76']])),{revision:'4',status:'SHORTAGE'});
+  assert.deepEqual(comboDraftStock([first,other,loose],new Map([[shared,'77']])),{revision:'4',status:'READY'});
+  assert.deepEqual(comboDraftStock([first,{...other,base_variant_ids:[]}],new Map([[shared,'77']])),{revision:'4',status:'UNAVAILABLE'});
+  assert.equal(comboDraftStock([loose],new Map([[shared,'12']])),null);
+});
