@@ -83,6 +83,7 @@ test('API exposes read allocate refund and compensating reversal only', () => {
   assert.match(routes, /service\.reverseCustomerReturnCredit/);
   assert.match(routes, /executeRequestWithIdempotency/);
   assert.match(routes, /withAuditOutboxTransaction/);
+  assert.match(routes, /await insertOutboxEvent\(client, outbox\);\s*return \{ entity, eventId: outbox\.eventId \};/);
   assert.doesNotMatch(routes, /\bCOD\b|MCP|write[-_ ]?off/i);
 });
 

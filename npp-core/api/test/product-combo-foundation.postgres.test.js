@@ -626,17 +626,37 @@ async function verifyComboTripLifecycle({pool,config,server,f,draftCtx,transact,
   await api(returnPath,{payload:{lines:[returnLine(16)]},status:409,errorCode:'CUSTOMER_RETURN_QUANTITY_CONFLICT'});
   const refundPayload={sourceCreditDocumentId:credit[0].id,amount:String(creditAmount),refundMethod:'CASH',destinationReference:'Khách nhận tiền tại quầy',reason:'Hoàn tiền hàng đã trả',refundDate:'2026-12-05'};
   await api('/api/customer-refunds',{payload:{...refundPayload,amount:String(creditAmount+1)},status:409,errorCode:'REFUND_EXCEEDS_AVAILABLE_CREDIT'});
+  // Verify that the actual HTTP transaction commits exactly one audit and
+  // outbox event for each refund mutation, including retries. Do not bypass
+  // the transaction guard by calling the accounting SQL directly.
+  const checkRefundEffects=async(id,actions,events)=>{
+    const audits=(await pool.query(
+      "SELECT action FROM shared.core_audit_records WHERE installation_id=$1 AND resource_type='accounting.customer_refund' AND resource_id=$2 ORDER BY action",
+      [installationId,id])).rows.map(row=>row.action);
+    const outbox=(await pool.query(
+      "SELECT event_type FROM shared.core_outbox_events WHERE installation_id=$1 AND aggregate_type='accounting.customer_refund' AND aggregate_id=$2 ORDER BY event_type",
+      [installationId,id])).rows.map(row=>row.event_type);
+    assert.deepEqual(audits,[...actions].sort());
+    assert.deepEqual(outbox,[...events].sort());
+  };
   const refundKey=key('refund');
   const refunded=await api('/api/customer-refunds',{payload:refundPayload,requestKey:refundKey});
   assert.equal(refunded.sourceCreditDocumentId,credit[0].id);
   assert.equal(Number(refunded.amount),creditAmount);
   assert.equal((await api('/api/customer-refunds',{payload:refundPayload,requestKey:refundKey})).id,refunded.id);
+  await checkRefundEffects(refunded.id,['create-refund'],['accounting.customer_refund.posted']);
   assert.equal(await balance(),0);
-  const reversed=await api('/api/customer-refunds/'+refunded.id+'/reverse',{payload:{reason:'Kiểm thử đảo hoàn tiền',reversedAt:'2026-12-05T06:00:00Z'},status:200});
+  const reversalPath='/api/customer-refunds/'+refunded.id+'/reverse';
+  const reversalPayload={reason:'Kiểm thử đảo hoàn tiền',reversedAt:'2026-12-05T06:00:00Z'};
+  const reversalKey=key('refund-reverse');
+  const reversed=await api(reversalPath,{payload:reversalPayload,status:200,requestKey:reversalKey});
   assert.equal(reversed.status,'reversed');
+  assert.equal((await api(reversalPath,{payload:reversalPayload,status:200,requestKey:reversalKey})).reversalId,reversed.reversalId);
+  await checkRefundEffects(refunded.id,['create-refund','reverse-refund'],['accounting.customer_refund.posted','accounting.customer_refund.reversed']);
   assert.equal(await balance(),-creditAmount);
   const restored=await api('/api/customer-refunds',{payload:refundPayload});
   assert.notEqual(restored.id,refunded.id);
+  await checkRefundEffects(restored.id,['create-refund'],['accounting.customer_refund.posted']);
   assert.equal(await balance(),0);
   await checkStock(88,9);
 }
