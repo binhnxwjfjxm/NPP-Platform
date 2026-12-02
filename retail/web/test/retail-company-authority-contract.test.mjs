@@ -13,7 +13,7 @@ test('Retail price override follows Công Ty permission and canonical payload', 
 
 test('Retail shortage gate defers controlled negative stock authority to Công Ty backend', () => {
   assert.match(source, /canNegativeStockIssue/);
-  assert.match(source, /const stockBlocked = shortageRows\.length > 0 && !canNegativeStockIssue/);
+  assert.match(source, /const stockBlocked = \(hasCombo \? comboStockShortage : shortageRows\.length > 0\) && !canNegativeStockIssue/);
   assert.match(source, /Công Ty sẽ kiểm tra quyền xuất vượt tồn và chính sách kho/);
   assert.doesNotMatch(source, /const stockBlocked = shortageRows\.length > 0;/);
 });

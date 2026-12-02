@@ -14,7 +14,7 @@ import { getRetailOrderAvailability } from '../src/services/retail-catalog.js';
 import { comboLifecyclePreviewEnabled, retailComboConfirmationAllowed } from '../src/services/sales-order-combo-draft.js';
 import { ensureSystemSalesChannel } from '../src/db/repositories/system-sales-channel.js';
 import * as orders from '../src/services/sales-order.js';
-import { normalizeSalesOrderEntryPayload } from '../src/services/sales-order-entry.js';
+import { normalizeSalesOrderEntryPayload, getSalesOrderEntrySettings } from '../src/services/sales-order-entry.js';
 import * as pricing from '../src/services/pricing.js';
 import { executeInventoryPost } from '../src/services/inventory-ledger.js';
 import { upsertInventoryTrackingPolicy } from '../src/services/inventory-lots.js';
@@ -513,10 +513,28 @@ async function verifyRetailComboCheckout({pool,config,f,draftCtx,transact,comboI
       return transact(client=>orders.confirmSalesOrder(client,{requestContext:fresh(END),id:orderId,expectedRevision:current.revision,idempotencyKey:key('confirm')}));
     };
     await stockHint('SHORTAGE');
+    const advertised=async requestContext=>{
+      const result=await getSalesOrderEntrySettings(pool,{requestContext});
+      assert.equal(result.ok,true,JSON.stringify(result));
+      return result.settings.comboCheckoutPreviewEnabled === true;
+    };
     assert.equal(comboLifecyclePreviewEnabled(fresh()),false);
+    assert.equal(await advertised(fresh()),false);
     assert.equal((await confirm()).code,'COMBO_CONFIRM_LOCKED');
     process.env.NPP_COMBO_LOT_D_CHECKOUT_PREVIEW='true';
     assert.equal(comboLifecyclePreviewEnabled(fresh()),true);
+    assert.equal(await advertised(fresh()),true);
+    assert.equal(await advertised({...fresh(),sourceApp:'npp-operations-web'}),false);
+    assert.equal(await advertised({...fresh(),permissions:fresh().permissions.filter(p=>p!==PERMISSIONS.coreSalesOrderConfirm)}),false);
+    const lotC=process.env.NPP_COMBO_LOT_C_PREVIEW;
+    try {
+      delete process.env.NPP_COMBO_LOT_C_PREVIEW;
+      assert.equal(comboLifecyclePreviewEnabled(fresh()),false);
+      assert.equal(await advertised(fresh()),false);
+    } finally {
+      if(lotC===undefined)delete process.env.NPP_COMBO_LOT_C_PREVIEW;
+      else process.env.NPP_COMBO_LOT_C_PREVIEW=lotC;
+    }
     assert.equal(comboLifecyclePreviewEnabled({...fresh(),permissions:[]}),false);
     assert.equal(comboLifecyclePreviewEnabled({...fresh(),sourceApp:'mcp-web'}),false);
     assert.equal(await retailComboConfirmationAllowed(pool,fresh(),{delivery_mode:'PICKUP',sales_channel_id:f.channel}),false);
