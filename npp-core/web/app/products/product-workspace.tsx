@@ -36,6 +36,7 @@ type Props = {
   initialUnits: UnitOfMeasure[];
   initialError?: string | null;
   comboPreviewEnabled?: boolean;
+  comboCatalogOnly?: boolean;
 };
 
 type Tab = 'products' | 'quick' | 'updates' | 'categories' | 'brands' | 'units';
@@ -163,6 +164,7 @@ export default function ProductWorkspace({
   initialUnits,
   initialError = null,
   comboPreviewEnabled = false,
+  comboCatalogOnly = false,
 }: Props) {
   const [tab, setTab] = useState<Tab>('products');
   const [comboMode, setComboMode] = useState<'list' | 'create' | null>(null);
@@ -678,7 +680,7 @@ export default function ProductWorkspace({
 
         {tab === 'units' ? <ProductUnitWorkspace initialProducts={products} initialUnits={initialUnits} selection={unitSelection} /> : null}
 
-        {comboPreviewEnabled ? <ProductComboWorkspace mode={comboMode} units={initialUnits} onClose={() => setComboMode(null)} /> : null}
+        {comboPreviewEnabled ? <ProductComboWorkspace mode={comboMode} units={initialUnits} catalogOnly={comboCatalogOnly} onClose={() => setComboMode(null)} /> : null}
 
         <Modal open={showVariantManager} title={selectedProduct ? `Quản lý SKU — ${selectedProduct.code}` : 'Quản lý SKU'} description="Quản lý SKU, đơn vị tính, quy đổi và mã vạch của sản phẩm." onClose={closeVariantManager} testId="variant-panel" size="large">
           <div className={styles.sectionHeader}>

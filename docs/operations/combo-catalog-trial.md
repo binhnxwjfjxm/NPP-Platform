@@ -1,0 +1,5 @@
+# Catalog-only production trial (Issue #1341)
+
+Owner requested a single production rollout after #1351 and the ability to create a test combo. Exact main before this change: fc3f5c675e66806346b39a7b4e9e5694a7139e76. Migration 171 already verified in run 46659633746; no new schema changes in lots B–D. Do not repeat migration.
+
+This narrow Company web release permits creating and editing inactive combo definitions and price rules through existing authenticated Company catalog routes. Production Vercel only; `NPP_COMBO_CATALOG_DISABLED=true` disables it. Sales draft, checkout, image preview, MCP and Customer Ordering gates remain unchanged. Production BFF rejects activation and order quote paths. Existing API permissions, canonical idempotency and catalog invariants remain authoritative. No change to direct backend API permissions. The UI must clearly state trial-only; no stock or receivable mutation. CI and Codex exact-head gates required before release; real device/business and tracked-lot/amendment acceptance remain open.
