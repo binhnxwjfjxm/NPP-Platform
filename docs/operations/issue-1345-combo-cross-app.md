@@ -1,0 +1,12 @@
+# Issue #1345 — Lot D cross-app combo acceptance
+
+Base main `a6b5f3349a7e0ee3f7c2ca50c570531e6cd5b9b7` is the owner-authorized gated merge of #1350. Source-only; no migration, deployment or production activation. Website/Customer Ordering repo exact main at audit: `ac87bf22c1b692f54b78bde008c49041abab5cf0`.
+
+## First increment — Retail read-only preview
+- Isolated Retail catalog and quote paths in the Company API and Retail BFF. Only active combo definitions, explicit combo identity rather than ordinary variant ID, catalog search by SKU/name/barcode. Canonical Retail channel, server pricing time, customer and warehouse scope; price/tax/availability/fingerprint all from the existing Company preview. No client channel, price, group or historical-time override. Read-only repeatable-read transaction. No mutation or synthetic SKU.
+- Both gateways require a development/test runtime and `NPP_COMBO_LOT_D_PREVIEW=true`; the Company adapter additionally checks the authenticated Retail source and read permissions. Existing production gates and ordinary Retail flows unchanged.
+- PostgreSQL regression covers inactive search, all price facts from the canonical resolver, channel-specific price, forged inputs, expiry, scope and installation isolation. Exact-head CI/Codex required; no claim of local DB verification.
+
+## Remaining release acceptance
+- Retail cart, save/reopen, checkout, receipts and retry with independent group/line identity; MCP and Customer Ordering authorized canonical adapters and UI; Delivery/Admin contract audit.
+- Carry #1344 tracked-lot/expiry, confirmed-order amendments and final integrated/UI acceptance as release blockers. No production switch until complete end-to-end acceptance, CI/Codex, and owner-approved rollout.

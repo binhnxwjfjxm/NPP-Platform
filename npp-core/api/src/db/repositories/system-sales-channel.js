@@ -4,7 +4,7 @@ function rows(result) {
   return Array.isArray(result?.rows) ? result.rows : [];
 }
 
-async function getSalesChannelByCode(client, { installationId, code }) {
+export async function getSalesChannelByCode(client, { installationId, code }) {
   const result = await client.query(
     `SELECT id, code, name, is_active
        FROM shared.sales_channels

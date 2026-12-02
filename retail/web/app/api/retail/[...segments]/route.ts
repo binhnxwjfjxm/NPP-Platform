@@ -37,6 +37,13 @@ type OrderWithVersions = {
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PRODUCT_LABEL_BATCH_SIZE = 100;
 
+function requireComboPreview() {
+  if ((process.env.NODE_ENV !== 'development' && process.env.NODE_ENV !== 'test')
+      || process.env.NPP_COMBO_LOT_D_PREVIEW !== 'true') {
+    throw new CompanyGatewayError('COMBO_PREVIEW_DISABLED', 'Chức năng combo Bán Lẻ chưa được mở.', 404, false);
+  }
+}
+
 function requestId(request: NextRequest) { return request.headers.get('x-request-id'); }
 function json(data: unknown, id: string, status = 200) { return NextResponse.json({ data, requestId: id }, { status, headers: { 'Cache-Control': 'no-store', 'x-request-id': id } }); }
 function errorResponse(error: unknown, id: string) {
@@ -193,6 +200,7 @@ export async function GET(request: NextRequest, { params }: { params: { segments
     if (path.length === 1 && path[0] === 'bootstrap') { const result = await bootstrap(id); return json(result.data, result.requestId); }
     if (path.length === 1 && path[0] === 'customers') { const result = await companyRequest<unknown>({ path: `/api/customers${query(request, ['search', 'active', 'limit', 'offset'])}`, requestId: id }); return json(result.data, result.requestId); }
     if (path.length === 1 && path[0] === 'products') { const result = await companyRequest<unknown>({ path: `/api/retail/products${query(request, ['search', 'categoryId', 'limit', 'offset'])}`, requestId: id }); return json(result.data, result.requestId); }
+    if (path.length === 1 && path[0] === 'combos') { requireComboPreview(); const result = await companyRequest<unknown>({ path: `/api/retail/combos${query(request, ['search', 'limit', 'offset'])}`, requestId: id }); return json(result.data, result.requestId); }
     if (path.length === 1 && path[0] === 'print-templates') { const result = await companyRequest<unknown>({ path: '/api/document-print-templates', requestId: id }); return json(result.data, result.requestId); }
     if (path.length === 1 && path[0] === 'orders') { const suffix = query(request, ['limit', 'offset', 'status', 'search']); const scoped = suffix ? `${suffix}&deliveryMode=PICKUP` : '?deliveryMode=PICKUP'; const result = await companyRequest<unknown>({ path: `/api/sales-orders${scoped}`, requestId: id }); return json(result.data, result.requestId); }
     if (path.length === 2 && path[0] === 'orders') { const result = await companyRequest<unknown>({ path: `/api/sales-orders/${salesOrderId(path[1])}`, requestId: id }); return json(request.nextUrl.searchParams.get('verify') === '1' ? retailWriteResponse(result.data) : await enrichRetailProductNames(result.data, result.requestId), result.requestId); }
@@ -205,6 +213,12 @@ export async function POST(request: NextRequest, { params }: { params: { segment
   const id = requestId(request) ?? crypto.randomUUID(); const path = parts(params);
   try {
     const payload = await body(request); const key = request.headers.get('idempotency-key');
+    if (path.length === 3 && path[0] === 'combos' && path[2] === 'preview') {
+      requireComboPreview();
+      if (!UUID_PATTERN.test(path[1])) throw new CompanyGatewayError('INVALID_COMBO_ID', 'Mã combo không hợp lệ.', 400, false);
+      const result = await companyRequest<unknown>({ path: `/api/retail/combos/${path[1]}/preview`, method: 'POST', body: payload, requestId: id });
+      return json(result.data, result.requestId);
+    }
     if (path.length === 1 && path[0] === 'orders') {
       const result = await companyRequest<unknown>({ path: '/api/sales-orders', method: 'POST', body: payload, idempotencyKey: key, requestId: id });
       return json(retailWriteResponse(result.data), result.requestId, 201);

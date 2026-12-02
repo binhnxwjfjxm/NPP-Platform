@@ -1,7 +1,7 @@
 const COMBO_SELECT = 'SELECT c.id, c.installation_id, c.sku, c.barcode, c.current_revision, r.name, r.unit_id, r.unit_code_snapshot, r.unit_name_snapshot, r.tax_basis, r.is_active, r.image_key, r.created_at, r.created_by FROM shared.product_combos c JOIN shared.product_combo_revisions r ON r.installation_id=c.installation_id AND r.combo_id=c.id AND r.revision=c.current_revision';
 
-export async function listCombos(client, { installationId, search, limit, offset }) {
-  return (await client.query(COMBO_SELECT + ' WHERE c.installation_id=$1 AND (c.sku ILIKE $2 OR r.name ILIKE $2 OR c.barcode ILIKE $2) ORDER BY c.sku, c.id LIMIT $3 OFFSET $4', [installationId, '%' + search + '%', limit, offset])).rows;
+export async function listCombos(client, { installationId, search, limit, offset, activeOnly = false }) {
+  return (await client.query(COMBO_SELECT + ' WHERE c.installation_id=$1 AND (NOT $5::boolean OR r.is_active) AND (c.sku ILIKE $2 OR r.name ILIKE $2 OR c.barcode ILIKE $2) ORDER BY c.sku, c.id LIMIT $3 OFFSET $4', [installationId, '%' + search + '%', limit, offset, activeOnly])).rows;
 }
 
 export async function getCombo(client, { installationId, id, forUpdate = false }) {

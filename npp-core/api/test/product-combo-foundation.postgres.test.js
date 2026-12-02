@@ -9,6 +9,8 @@ import { startServer } from '../src/server.js';
 import { createSharedComboImageStorage, sharedComboImageKey } from '../src/storage/product-images.js';
 import { PERMISSIONS } from '../src/access/permissions.js';
 import * as service from '../src/services/product-combos.js';
+import * as retailCombos from '../src/services/retail-combos.js';
+import { ensureSystemSalesChannel } from '../src/db/repositories/system-sales-channel.js';
 import * as orders from '../src/services/sales-order.js';
 import * as pricing from '../src/services/pricing.js';
 import { executeInventoryPost } from '../src/services/inventory-ledger.js';
@@ -887,6 +889,84 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal((await quote(BEFORE)).code,'BASE_PRICE_NOT_FOUND');
       assert.equal((await quote(END)).code,'BASE_PRICE_NOT_FOUND');
     }
+    // Lot D read-only Retail preview: use the system channel and server clock,
+    // keep the representative identity out of the ordinary SKU catalog.
+    const savedLotD = process.env.NPP_COMBO_LOT_D_PREVIEW;
+    const retailClient = await pool.connect();
+    try {
+      await retailClient.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      const retailCtx = { ...context(installationId, [f.warehouseId]), sourceApp: 'retail-web' };
+      const args = { requestContext: retailCtx, comboId: ids[0], payload: {
+        warehouseId: f.warehouseId, bundleCount: '1', customerId: f.customer,
+      } };
+      process.env.NPP_COMBO_LOT_D_PREVIEW = 'false';
+      assert.equal((await retailCombos.previewRetailCombo(retailClient, args)).code, 'COMBO_PREVIEW_DISABLED');
+      process.env.NPP_COMBO_LOT_D_PREVIEW = 'true';
+      assert.equal((await retailCombos.previewRetailCombo(retailClient, {
+        ...args, requestContext: { ...retailCtx, sourceApp: 'npp-operations-web' },
+      })).code, 'COMBO_PREVIEW_DISABLED');
+      assert.equal((await retailCombos.searchRetailCombos(retailClient, {
+        requestContext: { ...retailCtx, permissions: [] },
+      })).code, 'FORBIDDEN');
+      const retailChannel = await ensureSystemSalesChannel(retailClient, {
+        installationId, code: 'RETAIL', name: 'Retail', description: 'Kiểm thử', actorId: ACTOR,
+      });
+      const scopedList = await pricing.createPriceList(retailClient, {
+        installationId, payload: { code: 'COMBO-D-RETAIL', name: 'Giá Retail', listType: 'CHANNEL', channelId: retailChannel.id }, createdBy: ACTOR,
+      });
+      assert.equal(scopedList.ok, true, JSON.stringify(scopedList));
+      const rule = await service.createComboPriceItem(retailClient, {
+        installationId, id: ids[0], actorId: ACTOR, payload: {
+          priceListId: scopedList.priceList.id, adjustmentType: 'FIXED_PRICE', amountMinor: '4050000',
+          effectiveFrom: START, effectiveTo: END,
+        },
+      });
+      assert.equal(rule.ok, true, JSON.stringify(rule));
+      const inactive = await service.createCombo(retailClient, {
+        installationId, actorId: ACTOR, payload: definition(f, 'COMBO1-OFF', { isActive: false }),
+      });
+      assert.equal(inactive.ok, true, JSON.stringify(inactive));
+      const found = await retailCombos.searchRetailCombos(retailClient, {
+        requestContext: retailCtx, search: 'BAR-COMBO1',
+      });
+      assert.equal(found.ok, true, JSON.stringify(found));
+      assert.deepEqual(found.combos.map(row => [row.kind, row.comboId]), [['COMBO', ids[0]]]);
+      assert.ok(found.combos.every(row => !Object.hasOwn(row, 'variantId') && !Object.hasOwn(row, 'installationId')));
+      const quote = await retailCombos.previewRetailCombo(retailClient, args);
+      assert.equal(quote.ok, true, JSON.stringify(quote));
+      assert.equal(quote.preview.channelId, retailChannel.id);
+      assert.equal(quote.preview.finalUnitPriceMinor, '4050000');
+      assert.equal(quote.preview.totals.total, '4050000');
+      assert.equal(quote.preview.availableBundles, '0');
+      const canonical = await service.previewCombo(retailClient, {
+        requestContext: retailCtx, id: ids[0], payload: { ...args.payload, channelId: retailChannel.id },
+      });
+      assert.equal(quote.preview.fingerprint, canonical.preview.fingerprint);
+      assert.equal((await retailCombos.previewRetailCombo(retailClient, {
+        ...args, payload: { ...args.payload, warehouseId: f.warehouse2Id },
+      })).code, 'WAREHOUSE_SCOPE_DENIED');
+      for (const extra of [{ channelId: f.channel }, { priceAt: DURING }, { amountMinor: '1' }, { customerGroupId: randomUUID() }]) {
+        assert.equal((await retailCombos.previewRetailCombo(retailClient, {
+          ...args, payload: { ...args.payload, ...extra },
+        })).code, 'INVALID_COMBO_PREVIEW');
+      }
+      assert.equal((await retailCombos.previewRetailCombo(retailClient, {
+        ...args, requestContext: { ...retailCtx, receivedAt: END },
+      })).code, 'BASE_PRICE_NOT_FOUND');
+      assert.equal((await retailCombos.previewRetailCombo(retailClient, {
+        ...args, comboId: inactive.combo.id,
+      })).code, 'COMBO_NOT_PRICEABLE');
+      const isolated = await retailCombos.searchRetailCombos(retailClient, {
+        requestContext: { ...retailCtx, installationId: installationId + '-other' }, search: 'COMBO1',
+      });
+      assert.deepEqual(isolated.combos, []);
+    } finally {
+      if (savedLotD === undefined) delete process.env.NPP_COMBO_LOT_D_PREVIEW;
+      else process.env.NPP_COMBO_LOT_D_PREVIEW = savedLotD;
+      await retailClient.query('ROLLBACK');
+      retailClient.release();
+    }
+
     // Lot B draft integration: all three configured price points, overlapping
     // physical SKU, independent groups, document discount and historic prices.
     let lotCOrderId;
