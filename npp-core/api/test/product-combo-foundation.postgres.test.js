@@ -441,9 +441,25 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       }}));
       assert.equal(fullDraft.ok,true,JSON.stringify(fullDraft));
       const fullId=fullDraft.salesOrder.id;
-      const full=await transact(client=>orders.confirmSalesOrder(client,{
-        requestContext:draftCtx,id:fullId,idempotencyKey:'lot-c-full-'+randomUUID(),
-      }));
+      const full=await transact(async client=>{
+        const result=await orders.confirmSalesOrder(client,{
+          requestContext:draftCtx,id:fullId,idempotencyKey:'lot-c-full-'+randomUUID(),
+        });
+        assert.equal(result.ok,true,JSON.stringify(result));
+        // Another transaction cannot modify product inventory policy or
+        // any base/pack sibling while the confirmed demands are uncommitted.
+        await assert.rejects(pool.query(
+          'SELECT id FROM shared.products WHERE installation_id=$1 AND id=(SELECT product_id FROM shared.product_variants WHERE installation_id=$1 AND id=$2) FOR UPDATE NOWAIT',
+          [installationId,f.pack],
+        ),{code:'55P03'});
+        for(const variantId of [f.base,f.pack,f.tea]){
+          await assert.rejects(pool.query(
+            'SELECT id FROM shared.product_variants WHERE installation_id=$1 AND id=$2 FOR UPDATE NOWAIT',
+            [installationId,variantId],
+          ),{code:'55P03'});
+        }
+        return result;
+      });
       assert.equal(full.ok,true,JSON.stringify(full));
       assert.equal(full.salesOrder.fulfillmentStatus,'reserved');
       assert.equal(Number(full.salesOrder.versions.find(row=>row.status==='confirmed').total),4610000);

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { lockComboCatalogWrites } from './combo-catalog-lock.js';
 
 export async function setFulfillmentWriteContext(client) {
   await client.query(
@@ -16,6 +17,53 @@ export async function getFulfillmentSettings(client, { installationId }) {
   return Object.freeze({
     allowBackorder: result.rows[0]?.allow_backorder !== false,
   });
+}
+
+// Catalog writers lock the parent product before changing variant identity;
+// multi-product imports also take the catalog gate. Hold the same gate and
+// share locks on parent products and every sibling variant in stable order.
+// This prevents policy/base changes during confirmation and demand writes,
+// while permitting FK key-share checks by stock operations.
+export async function lockComboFulfillmentCatalog(client, {
+  installationId,
+  salesOrderId,
+  versionNumber,
+}) {
+  await lockComboCatalogWrites(client, installationId);
+  const products = await client.query(
+    `SELECT product.id
+       FROM shared.products product
+      WHERE product.installation_id = $1
+        AND EXISTS (
+          SELECT 1
+            FROM sales.sales_order_versions version
+            JOIN sales.sales_order_version_lines line
+              ON line.installation_id = version.installation_id
+             AND line.sales_order_version_id = version.id
+            JOIN shared.product_variants variant
+              ON variant.installation_id = line.installation_id
+             AND variant.id = line.variant_id
+           WHERE version.installation_id = $1
+             AND version.sales_order_id = $2
+             AND version.version_number = $3
+             AND variant.product_id = product.id
+        )
+      ORDER BY product.id
+      FOR SHARE OF product`,
+    [installationId, salesOrderId, versionNumber],
+  );
+  const ids = products.rows.map(row => row.id);
+  if (ids.length) {
+    await client.query(
+      `SELECT variant.id
+         FROM shared.product_variants variant
+        WHERE variant.installation_id = $1
+          AND variant.product_id = ANY($2::uuid[])
+        ORDER BY variant.product_id, variant.id
+        FOR SHARE OF variant`,
+      [installationId, ids],
+    );
+  }
 }
 
 export async function getConfirmedFulfillmentInput(client, {

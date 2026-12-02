@@ -7,6 +7,7 @@ import * as fulfillmentService from './sales-fulfillment.js';
 import { lockOrderStockScopes } from './sales-fulfillment-replenishment.js';
 import * as manualEditReleaseService from './sales-fulfillment-allocation-release.js';
 import * as salesOrderRepository from '../db/repositories/sales-order.js';
+import { lockComboFulfillmentCatalog } from '../db/repositories/sales-fulfillment.js';
 import * as commercialRepository from '../db/repositories/sales-order-commercial.js';
 import * as sourceEmployeeRepository from '../db/repositories/sales-order-provenance.js';
 import * as deliveryExecutionRepository from '../db/repositories/sales-order-delivery-execution.js';
@@ -1253,6 +1254,19 @@ export async function confirmSalesOrder(client, {
     versionNumber: resolvedVersion,
   });
   if (!verified.ok) return verified;
+
+  // Keep the observed version and its catalog identity stable through demand
+  // persistence. Catalog locks precede warehouse/SKU locks for combo orders.
+  if (verified.comboVerified) {
+    if (expectedRevision != null && String(expectedRevision).trim() !== String(existing.salesOrder.revision)) {
+      return failure('REVISION_CONFLICT', 'Đơn đã thay đổi. Hãy tải lại trước khi chốt.', true);
+    }
+    await lockComboFulfillmentCatalog(client, {
+      installationId: requestContext.installationId,
+      salesOrderId: id,
+      versionNumber: resolvedVersion,
+    });
+  }
 
   // Lock all affected warehouse/SKU scopes before legacy confirmation takes
   // FOR UPDATE on the Sales Order row or releases exact allocations.
