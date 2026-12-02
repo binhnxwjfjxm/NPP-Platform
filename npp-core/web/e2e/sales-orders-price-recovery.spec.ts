@@ -373,6 +373,27 @@ function manualOrderForRevision(
   };
 }
 
+// These scenarios mock browser-side order requests, not the server-rendered
+// monthly bootstrap. Enter through the actual history search so the browser
+// always loads the mocked list, even after a real combo order exists in the DB.
+async function openRecoveryOrder(page: Page) {
+  const search = 'CHECK-MANUAL-EDIT';
+  const [response] = await Promise.all([
+    page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === '/api/sales-orders'
+        && url.searchParams.get('scope') === 'history'
+        && url.searchParams.get('search') === search
+        && response.request().method() === 'GET';
+    }),
+    page.goto('/sales/sales-orders?search=' + encodeURIComponent(search)),
+  ]);
+  expect(response.ok(), await response.text()).toBeTruthy();
+  const { data } = await response.json();
+  expect(data.map((order: { id: string }) => order.id)).toEqual([ORDER_ID]);
+  await page.getByRole('button', { name: /Khách kiểm tra xung đột/ }).click();
+}
+
 test.describe('Sales Order manual edit stale revision recovery', () => {
   for (const commercialChanged of [false, true]) {
     test(commercialChanged
@@ -428,8 +449,7 @@ test.describe('Sales Order manual edit stale revision recovery', () => {
         });
       });
 
-      await page.goto('/sales/sales-orders');
-      await page.getByRole('button', { name: /Khách kiểm tra xung đột/ }).click();
+      await openRecoveryOrder(page);
       await page.getByRole('button', { name: 'Sửa đơn', exact: true }).click();
       const dialog = page.getByRole('dialog', { name: 'Biểu mẫu đơn bán hàng' });
       await expect(dialog).toBeVisible();
@@ -498,8 +518,7 @@ test('reopens and saves persisted prices without inventing missing system snapsh
     await route.fulfill({ status: 200, json: envelope() });
   });
   const openAndCheck = async () => {
-    await page.goto('/sales/sales-orders');
-    await page.getByRole('button', { name: /Khách kiểm tra xung đột/ }).click();
+    await openRecoveryOrder(page);
     await page.getByRole('button', { name: 'Sửa đơn', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Biểu mẫu đơn bán hàng' });
     await expect(dialog).toBeVisible();
@@ -587,8 +606,7 @@ test('editing another item preserves split prices through conflict, saved reread
     await route.fulfill({ status: 200, json: envelope() });
   });
   const open = async () => {
-    await page.goto('/sales/sales-orders');
-    await page.getByRole('button', { name: /Khách kiểm tra xung đột/ }).click();
+    await openRecoveryOrder(page);
     await page.getByRole('button', { name: 'Sửa đơn', exact: true }).click();
     return page.getByRole('dialog', { name: 'Biểu mẫu đơn bán hàng' });
   };
@@ -660,8 +678,7 @@ test('editing confirmed manual-order price saves the new amount and preserves a 
     await route.fulfill({ status: 200, json: envelope() });
   });
   const open = async () => {
-    await page.goto('/sales/sales-orders');
-    await page.getByRole('button', { name: /Khách kiểm tra xung đột/ }).click();
+    await openRecoveryOrder(page);
     await page.getByRole('button', { name: 'Sửa đơn', exact: true }).click();
     return page.getByRole('dialog', { name: 'Biểu mẫu đơn bán hàng' });
   };
