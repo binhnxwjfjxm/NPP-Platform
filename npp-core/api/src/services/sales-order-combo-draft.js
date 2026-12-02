@@ -5,6 +5,8 @@ import { previewCombo } from './product-combos.js';
 import { parseScaledDecimal, halfUp, taxAfterDiscount } from './sales-order-commercial.js';
 import { storedVnd } from './sales-order-saved-price.js';
 import { validateComboMoneyPrecision } from './product-combo-math.js';
+import { retailComboPreviewEnabled } from './retail-combos.js';
+import { getSalesChannelByCode } from '../db/repositories/system-sales-channel.js';
 
 // Version-local, server-owned group metadata on the existing commercial trace.
 // The physical order line is the only financial/stock line. No synthetic SKU.
@@ -21,9 +23,10 @@ const sameDecimal = (a,b) => {
 };
 
 function enabled(requestContext) {
-  // This is not a production switch. No draft creation in any production build,
-  // or via MCP, Retail, ordering, or other service principals.
-  return ['development','test'].includes(process.env.NODE_ENV)
+  // Company-only gate. Retail must use its own Lot D gate even when a
+  // bootstrap test principal is supplied. Neither gate enables production.
+  return requestContext?.sourceApp !== 'retail-web'
+    && ['development','test'].includes(process.env.NODE_ENV)
     && process.env.NPP_COMBO_LOT_B_PREVIEW === 'true'
     && (requestContext?.sourceApp === 'npp-operations-web'
       || (process.env.NODE_ENV === 'test' && requestContext?.roles?.includes('bootstrap')));
@@ -179,10 +182,12 @@ export async function prepareComboDraftGroups(client,{requestContext,payload,sou
   if (!explicit) return {ok:true,lines:[],groupCount:0};
   if (!Array.isArray(payload.comboGroups)||payload.comboGroups.length>50) return failure('INVALID_COMBO_GROUPS','Danh sách combo không hợp lệ');
   if (!payload.comboGroups.length&&!prior.groups.size) return {ok:true,lines:[],groupCount:0};
-  if (!allowCombo || !enabled(requestContext) || String(payload.sourceType??'MANUAL').toUpperCase()!=='MANUAL'
+  const retail = requestContext?.sourceApp === 'retail-web';
+  const draftEnabled = retail ? retailComboPreviewEnabled(requestContext) : enabled(requestContext);
+  if (!allowCombo || !draftEnabled || String(payload.sourceType??'MANUAL').toUpperCase()!=='MANUAL'
     || (sourceVersion && sourceVersion.sourceType!=='MANUAL')
     || (sourceVersion && sourceVersion.status!=='draft')) {
-    return failure('COMBO_DRAFT_FORBIDDEN','Chức năng lưu combo chỉ được mở trong môi trường thử nghiệm Công Ty');
+    return failure('COMBO_DRAFT_FORBIDDEN','Chức năng lưu combo chỉ được mở trong môi trường thử nghiệm được cấp phép');
   }
   if (!['core.product.read','core.price.read','core.inventory.read'].every(permission=>requestContext.permissions?.includes(permission))) {
     return failure('COMBO_DRAFT_FORBIDDEN','Không có quyền xem hàng hóa, giá hoặc tồn kho của combo');
@@ -191,6 +196,21 @@ export async function prepareComboDraftGroups(client,{requestContext,payload,sou
     return failure('COMBO_COMPONENT_EDIT_FORBIDDEN','Chỉ được sửa hoặc bỏ cả nhóm combo, không sửa riêng hàng thành phần');
   }
   const context=orderContext(payload);
+  if (retail) {
+    // Restrict the new channel path to the existing pickup workflow.
+    // Match the same canonical channel as Retail quote, even if a client
+    // supplied a different active salesChannelId to the generic order API.
+    if (String(payload.deliveryMode ?? '').toUpperCase() !== 'PICKUP'
+      || (sourceVersion && sourceVersion.deliveryMode !== 'PICKUP')) {
+      return failure('COMBO_DRAFT_FORBIDDEN','Combo Bán Lẻ chỉ hỗ trợ đơn nhận tại quầy.');
+    }
+    const channel = await getSalesChannelByCode(client, {
+      installationId: requestContext.installationId, code: 'RETAIL',
+    });
+    if (!channel || channel.is_active !== true || context.channelId !== channel.id) {
+      return failure('COMBO_RETAIL_CHANNEL_MISMATCH','Đơn combo phải sử dụng kênh bán lẻ của Công Ty.');
+    }
+  }
   if (payload.comboGroups.length && (context.priceSelectionMode!=='STANDARD'||context.currency!=='VND')) {
     return failure('COMBO_PRICE_MODE_UNSUPPORTED','Combo sử dụng chính sách giá hiện hành của Công Ty, không dùng giá lần mua trước');
   }

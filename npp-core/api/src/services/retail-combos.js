@@ -5,12 +5,16 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const COUNT = /^[1-9]\d{0,13}$/;
 const failure = (code, message) => ({ ok: false, code, message, retryable: false });
 
+// Shared environment/source gate for Retail quote and canonical draft save.
+// This is never a production activation switch.
+export function retailComboPreviewEnabled(requestContext) {
+  return ['development', 'test'].includes(process.env.NODE_ENV)
+    && process.env.NPP_COMBO_LOT_D_PREVIEW === 'true'
+    && requestContext?.sourceApp === 'retail-web';
+}
+
 function guard(requestContext) {
-  // This preview is not a production activation switch. No catalog, order
-  // or inventory writes are permitted by this adapter.
-  if (!['development', 'test'].includes(process.env.NODE_ENV)
-      || process.env.NPP_COMBO_LOT_D_PREVIEW !== 'true'
-      || requestContext?.sourceApp !== 'retail-web') {
+  if (!retailComboPreviewEnabled(requestContext)) {
     return failure('COMBO_PREVIEW_DISABLED', 'Chức năng combo Bán Lẻ chưa được mở.');
   }
   if (!['core.product.read', 'core.price.read', 'core.inventory.read']

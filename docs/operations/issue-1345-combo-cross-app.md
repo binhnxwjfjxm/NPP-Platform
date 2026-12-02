@@ -7,8 +7,12 @@ Base main `a6b5f3349a7e0ee3f7c2ca50c570531e6cd5b9b7` is the owner-authorized gat
 - Both gateways require a development/test runtime and `NPP_COMBO_LOT_D_PREVIEW=true`; the Company adapter additionally checks the authenticated Retail source and read permissions. Existing production gates and ordinary Retail flows unchanged.
 - PostgreSQL regression covers inactive search, all price facts from the canonical resolver, channel-specific price, forged inputs, expiry, scope and installation isolation. Exact-head CI/Codex required; no claim of local DB verification.
 
+## Second increment — Retail canonical draft
+- Verified first increment with 6/6 CI and clean Codex at `2df8a0d05e2988b45539487e5c9901ab904860c4`. Reuse its environment/source gate for canonical Retail draft creation and editing, restricted to the existing pickup workflow and server-resolved RETAIL channel. Company gate and test-only confirmation remain separate; no Retail confirmation/checkout activation.
+- Extend isolated PostgreSQL fixture to cover entry normalization, mixed combo and loose SKU identity, canonical price/fingerprint, tampering, old editor and component edit denial, persisted read and expired-quote draft preservation, resize rejection and blocked confirmation. Verify exact new head in CI/Codex; no claim of local DB tests.
+
 ## Remaining release acceptance
-- Retail cart, save/reopen, checkout, receipts and retry with independent group/line identity; MCP and Customer Ordering authorized canonical adapters and UI; Delivery/Admin contract audit.
+- Retail cart UI, draft save/reopen wiring, checkout, receipts and retry with independent group/line identity; MCP and Customer Ordering authorized canonical adapters and UI; Delivery/Admin contract audit.
 - Carry #1344 tracked-lot/expiry, confirmed-order amendments and final integrated/UI acceptance as release blockers. No production switch until complete end-to-end acceptance, CI/Codex, and owner-approved rollout.
 
 - First review: 6/6 CI passed on `797ffe59e5404269bcdd7e77eee686fb085550c6`. Valid Codex P2: shared status mapper unintentionally altered existing warehouse/customer errors. Restored the exact ordinary mapper, isolated combo status mapping at the new route only, and added regression assertions. Verify the corrected head separately.

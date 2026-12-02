@@ -12,6 +12,7 @@ import * as service from '../src/services/product-combos.js';
 import * as retailCombos from '../src/services/retail-combos.js';
 import { ensureSystemSalesChannel } from '../src/db/repositories/system-sales-channel.js';
 import * as orders from '../src/services/sales-order.js';
+import { normalizeSalesOrderEntryPayload } from '../src/services/sales-order-entry.js';
 import * as pricing from '../src/services/pricing.js';
 import { executeInventoryPost } from '../src/services/inventory-ledger.js';
 import { upsertInventoryTrackingPolicy } from '../src/services/inventory-lots.js';
@@ -960,6 +961,82 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
         requestContext: { ...retailCtx, installationId: installationId + '-other' }, search: 'COMBO1',
       });
       assert.deepEqual(isolated.combos, []);
+
+      // Save through the canonical entry normalizer and sales order service.
+      // This transaction is rolled back with the Retail-specific price fixture.
+      const retailOrderCtx = {
+        ...retailCtx, roles: [],
+        permissions: [...retailCtx.permissions, PERMISSIONS.coreSalesOrderRead,
+          PERMISSIONS.coreSalesOrderCreate, PERMISSIONS.coreSalesOrderUpdateDraft, PERMISSIONS.coreSalesOrderConfirm],
+      };
+      const selection = { comboId: ids[0], bundleCount: '1', expectedFingerprint: quote.preview.fingerprint };
+      const looseLine = { variantId: f.pack, quantity: '1', taxMode: 'INCLUSIVE', taxRate: '10' };
+      const draftInput = {
+        sourceType: 'MANUAL', customerMode: 'EXISTING', customerId: f.customer,
+        warehouseId: f.warehouseId, currency: 'VND', priceSelectionMode: 'STANDARD',
+        deliveryMode: 'PICKUP', collectionPolicy: 'PREPAID', lines: [looseLine], comboGroups: [selection],
+      };
+      const normalized = await normalizeSalesOrderEntryPayload(retailClient, { requestContext: retailOrderCtx, payload: draftInput });
+      assert.equal(normalized.ok, true, JSON.stringify(normalized));
+      assert.equal(normalized.payload.salesChannelId, retailChannel.id);
+      const create = (payload, requestContext = retailOrderCtx) =>
+        orders.createSalesOrder(retailClient, { requestContext, payload });
+      assert.equal((await create({ ...normalized.payload, salesChannelId: f.channel })).code, 'COMBO_RETAIL_CHANNEL_MISMATCH');
+      assert.equal((await create({ ...normalized.payload, comboGroups: [{ ...selection, amountMinor: '1' }] })).code, 'INVALID_COMBO_GROUP');
+      assert.equal((await create({ ...normalized.payload, comboGroups: [{ ...selection, expectedFingerprint: '0'.repeat(64) }] })).code, 'COMBO_PRICE_CHANGED');
+      process.env.NPP_COMBO_LOT_D_PREVIEW = 'false';
+      assert.equal((await create(normalized.payload)).code, 'COMBO_DRAFT_FORBIDDEN');
+      process.env.NPP_COMBO_LOT_D_PREVIEW = 'true';
+
+      const created = await create(normalized.payload);
+      assert.equal(created.ok, true, JSON.stringify(created));
+      const orderId = created.salesOrder.id;
+      const stored = created.salesOrder.versions.find(row => row.status === 'draft');
+      assert.equal(Number(stored.total), 4470000);
+      assert.equal(stored.comboGroups.length, 1);
+      assert.equal(stored.lines.length, 4);
+      assert.equal(new Set(stored.lines.map(row => row.id)).size, 4);
+      assert.equal(stored.lines.filter(row => row.variantId === f.pack).length, 2);
+      assert.equal(stored.comboGroups[0].fingerprint, quote.preview.fingerprint);
+      assert.equal(stored.comboGroups[0].basisTotalMinor, '4050000');
+      const group = stored.comboGroups[0];
+      const memberIds = new Set(group.components.map(row => row.lineId));
+      const ordinary = stored.lines.find(row => !memberIds.has(row.id));
+      assert.equal(ordinary.variantId, f.pack);
+      const read = await orders.getSalesOrder(retailClient, { requestContext: retailOrderCtx, id: orderId });
+      assert.equal(read.ok, true, JSON.stringify(read));
+      assert.deepEqual(read.salesOrder.versions.find(row => row.status === 'draft').comboGroups, stored.comboGroups);
+      const { comboGroups: _groups, ...oldEditorInput } = normalized.payload;
+      const update = (payload, requestContext = retailOrderCtx) =>
+        orders.updateSalesOrderDraft(retailClient, { requestContext, id: orderId, payload });
+      const unchanged = {
+        ...oldEditorInput, expectedRevision: stored.revision,
+        lines: [{ ...looseLine, sourceLineId: ordinary.id }],
+      };
+      assert.equal((await update(unchanged)).code, 'COMBO_GROUPS_REQUIRED');
+      const savedSelection = { ...selection, sourceGroupId: group.groupId };
+      assert.equal((await update({
+        ...unchanged, lines: [{ ...looseLine, sourceLineId: group.components[0].lineId }],
+        comboGroups: [savedSelection],
+      })).code, 'COMBO_COMPONENT_EDIT_FORBIDDEN');
+      const expiredCtx = { ...retailOrderCtx, receivedAt: END };
+      const preserved = await update({ ...unchanged, comboGroups: [savedSelection] }, expiredCtx);
+      assert.equal(preserved.ok, true, JSON.stringify(preserved));
+      const preservedVersion = preserved.salesOrder.versions.find(row => row.status === 'draft');
+      assert.equal(Number(preservedVersion.total), 4470000);
+      assert.equal(preservedVersion.comboGroups[0].groupId, group.groupId);
+      assert.equal(preservedVersion.comboGroups[0].fingerprint, group.fingerprint);
+      assert.equal((await update({
+        ...unchanged, expectedRevision: preservedVersion.revision,
+        lines: [{ ...looseLine, sourceLineId: preservedVersion.lines.find(row => row.lineNumber === 1).id }],
+        comboGroups: [{ ...savedSelection, bundleCount: '2' }],
+      }, expiredCtx)).code, 'BASE_PRICE_NOT_FOUND');
+      assert.equal((await orders.confirmSalesOrder(retailClient, {
+        requestContext: retailOrderCtx, id: orderId, idempotencyKey: 'combo-retail-confirm-' + randomUUID(),
+      })).code, 'COMBO_CONFIRM_LOCKED');
+      const persisted = await orders.getSalesOrder(retailClient, { requestContext: retailOrderCtx, id: orderId });
+      assert.equal(persisted.salesOrder.status, 'draft');
+      assert.equal(Number(persisted.salesOrder.versions.find(row => row.status === 'draft').total), 4470000);
     } finally {
       if (savedLotD === undefined) delete process.env.NPP_COMBO_LOT_D_PREVIEW;
       else process.env.NPP_COMBO_LOT_D_PREVIEW = savedLotD;
