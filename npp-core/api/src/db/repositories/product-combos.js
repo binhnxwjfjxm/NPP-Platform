@@ -70,7 +70,7 @@ export async function setCurrentRevision(client, { installationId, id, revision,
 // Sellable physical capacity follows the same location/lot eligibility as
 // allocation (FEFO/FIFO). Warehouse holds are subtracted once, independently
 // of exact lot reservations already reflected in available_quantity.
-export async function listComboEligibleAvailability(client, {installationId,warehouseId,baseVariantIds,excludingSalesOrderId=null}) {
+export async function listComboEligibleAvailability(client, {installationId,warehouseId,baseVariantIds,excludingSalesOrderId=null,excludingDemandId=null}) {
   if (!baseVariantIds.length) return [];
   return (await client.query(`
     WITH requested AS (SELECT DISTINCT unnest($3::uuid[]) AS base_variant_id),
@@ -94,12 +94,13 @@ export async function listComboEligibleAvailability(client, {installationId,ware
       FROM sales.sales_order_fulfillment_demands d
       WHERE d.installation_id=$1 AND d.warehouse_id=$2 AND d.base_variant_id IN (SELECT base_variant_id FROM requested)
         AND d.state='ACTIVE' AND ($4::uuid IS NULL OR d.sales_order_id<>$4::uuid)
+        AND ($5::uuid IS NULL OR d.id<>$5::uuid)
       GROUP BY d.base_variant_id
     )
     SELECT requested.base_variant_id,
       greatest(COALESCE(eligible.available,0)-COALESCE(held.quantity,0),0)::numeric(30,12)::text AS available_quantity
     FROM requested LEFT JOIN eligible USING(base_variant_id) LEFT JOIN held USING(base_variant_id)
-  `,[installationId,warehouseId,baseVariantIds,excludingSalesOrderId])).rows;
+  `,[installationId,warehouseId,baseVariantIds,excludingSalesOrderId,excludingDemandId])).rows;
 }
 
 export async function listPriceItems(client, { installationId, id }) {

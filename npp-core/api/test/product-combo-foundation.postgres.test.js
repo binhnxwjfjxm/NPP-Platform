@@ -16,7 +16,7 @@ import { ensureSystemSalesChannel } from '../src/db/repositories/system-sales-ch
 import * as orders from '../src/services/sales-order.js';
 import { normalizeSalesOrderEntryPayload, getSalesOrderEntrySettings } from '../src/services/sales-order-entry.js';
 import * as pricing from '../src/services/pricing.js';
-import { executeInventoryPost } from '../src/services/inventory-ledger.js';
+import { executeInventoryPost, postInventoryMovement } from '../src/services/inventory-ledger.js';
 import { upsertInventoryTrackingPolicy } from '../src/services/inventory-lots.js';
 import { issueDirectSalesOrderStock } from '../src/services/sales-direct-stock-issue.js';
 import { completeDirectSalesOrder, settleDirectSalesOrder } from '../src/services/sales-manual-completion.js';
@@ -1444,6 +1444,45 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal(refreshed.ok,true,JSON.stringify(refreshed));
       assert.equal(refreshed.salesOrder.fulfillmentStatus,confirmed.salesOrder.fulfillmentStatus);
       assert.equal(refreshed.salesOrder.fulfillment,null);
+      // Exercise the actual inbound projector and replenishment queue. Each
+      // transaction rolls back its extra stock so later lifecycle assertions
+      // continue to use the original 120 milk / 10 tea fixture.
+      const comboLineIds=new Set(saved.comboGroups.flatMap(group=>group.components.map(component=>component.lineId)));
+      const comboMilkHeld=async client=>Number((await client.query(
+        "SELECT COALESCE(sum(reserved_base_quantity),0) AS held FROM sales.sales_order_fulfillment_demands WHERE installation_id=$1 AND sales_order_id=$2 AND state='ACTIVE' AND base_variant_id=$3 AND sales_order_line_id=ANY($4::uuid[])",
+        [installationId,lotCOrderId,f.base,[...comboLineIds]])).rows[0].held);
+      const expectedComboMilk=sum(milk.filter(row=>comboLineIds.has(row.sales_order_line_id)),'ordered_base_quantity');
+      assert.ok(expectedComboMilk>sum(milk.filter(row=>comboLineIds.has(row.sales_order_line_id)),'reserved_base_quantity'));
+      for(const tracked of [false,true]){
+        const client=await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const before=await comboMilkHeld(client);
+          let ineligibleLocation=f.locationId;
+          if(tracked){
+            const policy=await upsertInventoryTrackingPolicy(client,{requestContext:ctx,payload:{
+              baseVariantId:f.base,lotTrackingMode:'REQUIRED',expiryTrackingMode:'REQUIRED',locationRequired:true,expectedVersion:1,
+            }});
+            assert.equal(policy.ok,true,JSON.stringify(policy));
+          }else{
+            ineligibleLocation=randomUUID();
+            await client.query("INSERT INTO shared.warehouse_locations (id,installation_id,warehouse_id,code,name,location_type,is_active,created_by,updated_by) VALUES ($1,$2,$3,'QUARANTINE-REPLENISH','Kệ cách ly','quarantine',true,$4,$4)",[ineligibleLocation,installationId,f.warehouseId,ACTOR]);
+          }
+          const inbound=async(locationId,lot)=>postInventoryMovement(client,{requestContext:ctx,idempotencyKey:'combo-replenish-'+randomUUID(),payload:{
+            movementType:'OPENING_BALANCE',sourceDomain:'INVENTORY',sourceDocumentType:'OPENING_BALANCE_IMPORT',sourceDocumentId:'combo-replenish-'+randomUUID(),documentDate:'2026-12-04',
+            lines:[{warehouseId:f.warehouseId,locationId,sourceVariantId:f.base,sourceQuantity:'300',direction:'IN',...lot}],
+          }});
+          const rejectedStock=await inbound(ineligibleLocation,tracked?{lotCode:'EXPIRED-REPLENISH',expiryDate:'2000-01-01'}:{});
+          assert.equal(rejectedStock.ok,true,JSON.stringify(rejectedStock));
+          assert.equal(await comboMilkHeld(client),before,'ineligible inbound must not promote combo holds');
+          const acceptedStock=await inbound(f.locationId,tracked?{lotCode:'VALID-REPLENISH',expiryDate:'2099-01-01'}:{});
+          assert.equal(acceptedStock.ok,true,JSON.stringify(acceptedStock));
+          assert.equal(await comboMilkHeld(client),expectedComboMilk,'eligible inbound promotes every waiting combo component without double-counting sibling holds');
+        }finally{
+          await client.query('ROLLBACK');
+          client.release();
+        }
+      }
       const cancel=await transact(client=>orders.cancelSalesOrder(client,{
         requestContext:expiredContext,id:lotCOrderId,idempotencyKey:'lot-c-cancel-'+randomUUID(),payload:{reason:'Kiểm thử hoàn trả giữ hàng'},
       }));

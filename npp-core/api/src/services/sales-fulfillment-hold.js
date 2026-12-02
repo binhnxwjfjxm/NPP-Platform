@@ -1,4 +1,6 @@
 import { withTransactionLocalSetting } from '../db/transaction-local-setting.js';
+import { listComboEligibleAvailability } from '../db/repositories/product-combos.js';
+import { hasComboLine } from './sales-order-combo-marker.js';
 
 const QUANTITY_PATTERN = /^(0|[1-9]\d{0,17})(?:\.(\d{1,12}))?$/;
 const SCALE = 1_000_000_000_000n;
@@ -48,8 +50,12 @@ export async function loadDemandHoldAvailability(client, {
     );
   }
   const demandResult = await client.query(
-    `SELECT demand.*
+    `SELECT demand.*, line.pricing_trace_snapshot
        FROM sales.sales_order_fulfillment_demands demand
+       JOIN sales.sales_order_version_lines line
+         ON line.installation_id = demand.installation_id
+        AND line.sales_order_version_id = demand.sales_order_version_id
+        AND line.id = demand.sales_order_line_id
       WHERE demand.installation_id = $1
         AND demand.id = $2
         AND demand.state = 'ACTIVE'${forUpdate ? ' FOR UPDATE OF demand' : ''}`,
@@ -97,9 +103,22 @@ export async function loadDemandHoldAvailability(client, {
   const allocated = parseHoldQuantity(demand.allocated_base_quantity) ?? 0n;
   const onHand = parseHoldQuantity(availabilityResult.rows?.[0]?.on_hand_quantity) ?? 0n;
   const totalHeld = parseHoldQuantity(availabilityResult.rows?.[0]?.total_held_quantity) ?? 0n;
-  const free = parseHoldQuantity(availabilityResult.rows?.[0]?.free_quantity) ?? 0n;
+  const warehouseFree = parseHoldQuantity(availabilityResult.rows?.[0]?.free_quantity) ?? 0n;
+  let free = warehouseFree;
+  if (hasComboLine(demand)) {
+    // Exact allocated stock remains a fact. Only the unallocated capacity
+    // must be sellable. Exclude this demand alone, not its sibling lines.
+    const eligible = await listComboEligibleAvailability(client, {
+      installationId, warehouseId: demand.warehouse_id,
+      baseVariantIds: [demand.base_variant_id], excludingDemandId: demand.id,
+    });
+    const sellable = parseHoldQuantity(eligible[0]?.available_quantity);
+    if (sellable === null) throw new Error('FULFILLMENT_COMBO_ELIGIBILITY_INVALID');
+    if (sellable < free) free = sellable;
+  }
   const availableForDemand = allocated + free;
-  const heldByOthers = onHand > availableForDemand ? onHand - availableForDemand : 0n;
+  const warehouseCapacity = allocated + warehouseFree;
+  const heldByOthers = onHand > warehouseCapacity ? onHand - warehouseCapacity : 0n;
   return Object.freeze({
     demand,
     onHandBaseQuantity: formatHoldQuantity(onHand),
@@ -159,6 +178,7 @@ export async function reconcileDemandHold(client, {
   demandId,
   actorId,
   targetBaseQuantity = null,
+  onlyIncrease = false,
 }) {
   const loaded = await loadDemandHoldAvailability(client, {
     installationId,
@@ -196,6 +216,13 @@ export async function reconcileDemandHold(client, {
   }
 
   const reserved = clamp(capacity, allocated, requestedTarget);
+  // Replenishment may encounter generic stock that is not eligible for this
+  // combo, or a previously held lot that has expired. It must not promote or
+  // take away an existing hold; explicit reconciliation remains separate.
+  if (onlyIncrease && targetBaseQuantity === null
+    && reserved <= (parseHoldQuantity(loaded.demand.reserved_base_quantity) ?? allocated)) {
+    return Object.freeze({ ok: true, changed: false });
+  }
   const backordered = requestedTarget - reserved;
   const demand = await withTransactionLocalSetting(
     client,
@@ -243,6 +270,7 @@ export async function reconcileDemandHold(client, {
   });
   return Object.freeze({
     ok: true,
+    changed: true,
     demand,
     fulfillmentStatus,
     targetBaseQuantity: formatHoldQuantity(requestedTarget),
