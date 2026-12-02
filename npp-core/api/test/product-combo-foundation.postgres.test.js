@@ -1600,6 +1600,44 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       if(imageFlag===undefined)delete process.env.NPP_COMBO_LOT_B_PREVIEW;
       else process.env.NPP_COMBO_LOT_B_PREVIEW=imageFlag;
     }
+
+    // Catalog-only mutations are restricted by the current persisted parent,
+    // even when an ordinary API caller activates a combo after the UI read.
+    const trial='/catalog-trial';
+    const trialRule={priceListId:f.priceList,adjustmentType:'FIXED_PRICE',amountMinor:'4190000',effectiveFrom:START,effectiveTo:END};
+    const assertTrialConflict=result=>{assert.equal(result.status,409,JSON.stringify(result.json));assert.equal(result.json.error.code,'COMBO_CATALOG_TRIAL_CONFLICT');};
+    assertTrialConflict(await request(trial,'POST',definition(f,'TRIAL-ACTIVE')));
+    assert.equal((await request(trial+'/'+ids[0]+'/preview','POST',{})).status,405);
+    assert.equal((await request(trial+'/'+ids[0]+'/image','GET')).status,405);
+    const trialCreated=await request(trial,'POST',definition(f,'TRIAL-INACTIVE',{isActive:false}));
+    assert.equal(trialCreated.status,201,JSON.stringify(trialCreated.json));
+    const trialId=trialCreated.json.data.id;
+    const trialPath=trial+'/'+trialId;
+    const editedTrial=await request(trialPath,'PATCH',{isActive:false,expectedRevision:'1',name:'Combo thử'});
+    assert.equal(editedTrial.status,200,JSON.stringify(editedTrial.json));
+    assertTrialConflict(await request(trialPath,'PATCH',{isActive:true,expectedRevision:'2'}));
+    const trialPriceKey='trial-price-'+randomUUID();
+    const trialPrice=await request(trialPath+'/prices','POST',trialRule,trialPriceKey);
+    assert.equal(trialPrice.status,201,JSON.stringify(trialPrice.json));
+    const trialItem=trialPrice.json.data.id;
+    const trialUpdated=await request(trialPath+'/prices/'+trialItem,'PATCH',{expectedRevision:'1',amountMinor:'4290000'});
+    assert.equal(trialUpdated.status,200,JSON.stringify(trialUpdated.json));
+    const activated=await request('/'+trialId,'PATCH',{expectedRevision:'2',isActive:true});
+    assert.equal(activated.status,200,JSON.stringify(activated.json));
+    assertTrialConflict(await request(trialPath,'PATCH',{expectedRevision:'3',isActive:false}));
+    assertTrialConflict(await request(trialPath+'/prices','POST',{...trialRule,minQuantity:'2'}));
+    assertTrialConflict(await request(trialPath+'/prices/'+trialItem,'PATCH',{expectedRevision:'2',amountMinor:'1'}));
+    // A retry of a completed request returns the original response, not a new write.
+    const trialReplay=await request(trialPath+'/prices','POST',trialRule,trialPriceKey);
+    assert.equal(trialReplay.status,201,JSON.stringify(trialReplay.json));
+    assert.equal(trialReplay.json.data.id,trialItem);
+    const savedRules=await request('/'+trialId+'/prices');
+    assert.equal(savedRules.json.data.length,1);
+    assert.equal(savedRules.json.data[0].revision,'2');
+    assert.equal(savedRules.json.data[0].amountMinor,'4290000');
+    assert.equal((await request('/'+trialId)).json.data.isActive,true);
+    const ordinaryPrice=await request('/'+trialId+'/prices/'+trialItem,'PATCH',{expectedRevision:'2',amountMinor:'4390000'});
+    assert.equal(ordinaryPrice.status,200,JSON.stringify(ordinaryPrice.json));
   }finally{
     if(server)await new Promise((resolve,reject)=>server.close(e=>e?reject(e):resolve()));
     await closePool();
