@@ -19,7 +19,7 @@ async function handle(request:NextRequest,method:'GET'|'PUT'|'DELETE') {
   if(!UUID.test(comboId)||(method!=='GET'&&!/^[1-9]\d{0,18}$/.test(revision)))return fail(400,'INVALID_COMBO_IMAGE_REQUEST','Mã hoặc phiên bản combo không hợp lệ');
   let key:string|undefined;
   if(method!=='GET'){
-    try{key=normalizeIdempotencyKey(request.headers.get('idempotency-key')??'');}
+    try{key=normalizeIdempotencyKey(request.headers.get('idempotency-key')??'')??undefined;}
     catch{return fail(400,'INVALID_IDEMPOTENCY_KEY','Khóa chống xử lý trùng không hợp lệ');}
     if(!key||!isValidIdempotencyKey(key))return fail(400,'INVALID_IDEMPOTENCY_KEY','Khóa chống xử lý trùng không hợp lệ');
   }

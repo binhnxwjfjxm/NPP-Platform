@@ -90,6 +90,17 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Verify Company release image decoder
+        shell: bash
+        run: |
+          set -euo pipefail
+          release="$(mktemp -d)"
+          trap 'rm -rf "$release"' EXIT
+          git -C .. archive HEAD package.json package-lock.json Procfile npp-core/api packages | tar -x -C "$release"
+          cd "$release"
+          npm ci --omit=dev --ignore-scripts --workspace npp-core-api
+          node --test npp-core/api/test/product-combo-image-input.test.js
+
       - name: Verify Core web
         run: npm --prefix .. run verify:core-web
 

@@ -412,6 +412,18 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal((await request('/'+id,'PATCH',{expectedRevision:'4',hasImage:true})).status,400);
       assert.equal((await imageRequest('PUT','4',null,webp)).status,400);
       assert.equal((await imageRequest('PUT','4','bad-image-'+randomUUID(),Buffer.from('not a webp'))).status,400);
+      const headerOnly=Buffer.from(webp.subarray(0,30));
+      headerOnly.writeUInt32LE(headerOnly.length-8,4);
+      headerOnly.writeUInt32LE(10,16);
+      const oversized=Buffer.from('UklGRiQAAABXRUJQVlA4TBcAAAAvQAYAAAdQqHoUtP8BICH8P69G9D89AAA=','base64');
+      const losslessHeader=Buffer.from('UklGRh4AAABXRUJQVlA4TBEAAAAvAUAAAAdQqHoUtP+BiOh/AAA=','base64').subarray(0,26);
+      losslessHeader.writeUInt32LE(losslessHeader.length-8,4);
+      losslessHeader.writeUInt32LE(5,16);
+      for(const malformed of [headerOnly,losslessHeader,oversized]){
+        assert.equal((await imageRequest('PUT','4','malformed-image-'+randomUUID(),malformed)).status,400);
+        assert.equal(imageCalls.filter(row=>row.kind==='PutObjectCommand').length,0);
+        assert.equal((await imageRequest('GET')).json.data.revision,'4');
+      }
       assert.equal((await imageRequest('PUT','3','stale-image-'+randomUUID(),webp)).status,409);
       assert.equal(imageCalls.filter(row=>row.kind==='PutObjectCommand').length,0);
       const uploadKey='upload-'+randomUUID();
