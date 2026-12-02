@@ -14,11 +14,19 @@ function apiError(code, message, details = {}, retryable = false, statusCode = 5
 function statusFor(code) {
   if (code === 'UNAUTHORIZED' || code === 'PRINT_AGENT_UNAUTHORIZED') return 401;
   if (code === 'FORBIDDEN' || code === 'WAREHOUSE_SCOPE_DENIED') return 403;
-  if (['COMBO_PREVIEW_DISABLED', 'COMBO_NOT_FOUND', 'WAREHOUSE_NOT_FOUND', 'CUSTOMER_NOT_FOUND'].includes(code)) return 404;
   if (['SALES_ORDER_NOT_FOUND', 'VARIANT_NOT_FOUND', 'SALES_CHANNEL_NOT_FOUND', 'PRINT_AGENT_NOT_FOUND', 'PRINT_JOB_NOT_FOUND'].includes(code)) return 404;
-  if (['BASE_PRICE_NOT_FOUND', 'VARIANT_NOT_PRICEABLE', 'COMBO_NOT_PRICEABLE', 'COMBO_COMPONENT_CHANGED', 'COMBO_REFERENCE_PRICE_REQUIRED', 'PRINT_AGENT_OFFLINE', 'PRINT_JOB_NOT_CLAIMED'].includes(code)) return 409;
+  if (['BASE_PRICE_NOT_FOUND', 'VARIANT_NOT_PRICEABLE', 'PRINT_AGENT_OFFLINE', 'PRINT_JOB_NOT_CLAIMED'].includes(code)) return 409;
   return 400;
 }
+
+// Combo-only HTTP semantics must never change existing Retail routes.
+function comboStatusFor(code) {
+  if (['COMBO_PREVIEW_DISABLED', 'COMBO_NOT_FOUND', 'WAREHOUSE_NOT_FOUND', 'CUSTOMER_NOT_FOUND'].includes(code)) return 404;
+  if (['COMBO_NOT_PRICEABLE', 'COMBO_COMPONENT_CHANGED', 'COMBO_REFERENCE_PRICE_REQUIRED'].includes(code)) return 409;
+  return statusFor(code);
+}
+
+export const retailCatalogRouteInternals = Object.freeze({ statusFor, comboStatusFor });
 
 function parseInteger(value, fallback, max) {
   if (value === null) return fallback;
@@ -78,8 +86,8 @@ async function authorize(req, res, options, permission) {
   return ensureWarehouseScopes(options, requestContext);
 }
 
-function sendServiceError(res, result, options) {
-  sendError(res, apiError(result.code, result.message, result.details ?? {}, Boolean(result.retryable), statusFor(result.code)), options.requestId, options.receivedAt);
+function sendServiceError(res, result, options, mapStatus = statusFor) {
+  sendError(res, apiError(result.code, result.message, result.details ?? {}, Boolean(result.retryable), mapStatus(result.code)), options.requestId, options.receivedAt);
 }
 
 async function readLimitedJsonBody(req, maxBytes) {
@@ -385,7 +393,7 @@ export async function handleRetailCatalogRoutes(req, res, options) {
           requestContext: context, comboId: comboPreviewMatch[1], payload,
         });
       await client.query('COMMIT');
-      if (!result.ok) sendServiceError(res, result, options);
+      if (!result.ok) sendServiceError(res, result, options, comboStatusFor);
       else sendSuccess(res, search ? result.combos : result.preview, options.requestId, options.receivedAt);
     } catch (cause) {
       if (client) await client.query('ROLLBACK').catch(() => {});

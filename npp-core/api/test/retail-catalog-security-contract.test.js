@@ -7,6 +7,7 @@ import {
   retailCatalogInternals,
 } from '../src/services/retail-catalog.js';
 import * as salesOrderRepository from '../src/db/repositories/sales-order.js';
+import { retailCatalogRouteInternals } from '../src/routes/retail-catalog.js';
 
 const source = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
@@ -215,4 +216,23 @@ test('preview Khả dụng nhiều SKU dùng truy vấn batch thay vì tăng tru
   assert.equal(queries.length, 2);
   assert.equal(queries[0].params[1].length, 3);
   assert.equal(queries[1].params[2].length, 3);
+});
+
+test('Mã lỗi HTTP riêng của combo không đổi contract Retail cũ', () => {
+  const { statusFor, comboStatusFor } = retailCatalogRouteInternals;
+  for (const code of ['WAREHOUSE_NOT_FOUND', 'CUSTOMER_NOT_FOUND', 'COMBO_PREVIEW_DISABLED', 'COMBO_NOT_FOUND']) {
+    assert.equal(statusFor(code), 400, code);
+    assert.equal(comboStatusFor(code), 404, code);
+  }
+  for (const code of ['COMBO_NOT_PRICEABLE', 'COMBO_COMPONENT_CHANGED', 'COMBO_REFERENCE_PRICE_REQUIRED']) {
+    assert.equal(statusFor(code), 400, code);
+    assert.equal(comboStatusFor(code), 409, code);
+  }
+  for (const [code, expected] of [['UNAUTHORIZED', 401], ['FORBIDDEN', 403], ['WAREHOUSE_SCOPE_DENIED', 403], ['VARIANT_NOT_FOUND', 404], ['BASE_PRICE_NOT_FOUND', 409], ['INVALID_INPUT', 400]]) {
+    assert.equal(statusFor(code), expected, code);
+    assert.equal(comboStatusFor(code), expected, code);
+  }
+  const route = source('../src/routes/retail-catalog.js');
+  assert.equal((route.match(/sendServiceError\(res, result, options, comboStatusFor\)/g) ?? []).length, 1);
+  assert.match(route, /sendServiceError\(res, result, options, comboStatusFor\);\s*else sendSuccess\(res, search \? result\.combos : result\.preview/);
 });
