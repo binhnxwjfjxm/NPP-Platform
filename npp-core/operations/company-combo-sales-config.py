@@ -123,6 +123,23 @@ def configure(sha, desired):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_company_environment_writers_share_job_lock(self):
+        repo = Path(__file__).resolve().parents[2]
+        workflows = repo / ".github" / "workflows"
+        for filename in (
+            "company-combo-sales-config-manual.yml",
+            "company-product-image-r2-config-manual.yml",
+            "vps-company-backend-manual.yml",
+        ):
+            text = (workflows / filename).read_text()
+            with self.subTest(workflow=filename):
+                self.assertIn(
+                    "\n    concurrency:\n      group: vps-production-db-migration\n"
+                    "      cancel-in-progress: false\n",
+                    text,
+                )
+                self.assertNotRegex(text, r"(?m)^concurrency:")
+
     def test_add_preserves_other_bytes(self):
         before = b"# config\nOTHER='keep exactly'\n"
         self.assertEqual(change_flag(before, "true"), before + KEY + b"=true\n")
