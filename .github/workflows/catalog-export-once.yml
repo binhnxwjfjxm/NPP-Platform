@@ -1,0 +1,134 @@
+name: One-time encrypted catalog export
+on:
+  push:
+    branches: ['agent/catalog-export-20261203']
+    paths: ['.github/workflows/catalog-export-once.yml']
+permissions:
+  contents: read
+concurrency:
+  group: catalog-export-once-20261203
+  cancel-in-progress: false
+jobs:
+  export:
+    if: github.repository == 'binhnxwjfjxm/NPP-Platform' && github.actor == 'binhnxwjfjxm' && github.ref == 'refs/heads/agent/catalog-export-20261203'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VPS_DB_HOST: ${{ vars.VPS_DB_HOST }}
+      VPS_SSH_USER: ${{ vars.VPS_SSH_USER }}
+    steps:
+      - name: Read one catalog snapshot and encrypt before upload
+        shell: bash
+        env:
+          VPS_DB_SSH_KEY: ${{ secrets.VPS_DB_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d="$RUNNER_TEMP/catalog-export"
+          mkdir -m 700 "$d"
+          trap 'rm -f "$d/db.key" "$d/known_hosts" "$d/catalog.json" "$d/catalog.json.gz" "$d/recipient.pem" "$d/error.txt"' EXIT
+          test -n "$VPS_DB_HOST" && test -n "$VPS_SSH_USER" && test -n "$VPS_DB_SSH_KEY"
+          printf '%s\n' "$VPS_DB_SSH_KEY" > "$d/db.key"
+          chmod 600 "$d/db.key"
+          ssh-keygen -y -f "$d/db.key" >/dev/null
+          ssh-keyscan -T 10 -H "$VPS_DB_HOST" > "$d/known_hosts" 2>/dev/null
+          test -s "$d/known_hosts"
+          if ! ssh -i "$d/db.key" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" "$VPS_SSH_USER@$VPS_DB_HOST" 'sudo -n -u postgres psql -X -qAt -v ON_ERROR_STOP=1 -P pager=off -d npp_production' > "$d/catalog.json" 2> "$d/error.txt" <<'SQL'
+          BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+          SET LOCAL statement_timeout = '45000ms';
+          SET LOCAL lock_timeout = '3000ms';
+          SET LOCAL TIME ZONE 'Asia/Ho_Chi_Minh';
+          WITH scope AS (
+            SELECT min(installation_id) installation_id
+            FROM shared.products
+            HAVING count(DISTINCT installation_id) = 1
+          ), products AS (
+            SELECT p.code, p.name, p.catalog_name, c.name AS category, b.name AS brand, p.description, p.is_active
+            FROM shared.products p
+            JOIN scope s ON s.installation_id=p.installation_id
+            LEFT JOIN shared.product_categories c ON c.installation_id=p.installation_id AND c.id=p.category_id
+            LEFT JOIN shared.product_brands b ON b.installation_id=p.installation_id AND b.id=p.brand_id
+          ), variants AS (
+            SELECT p.code AS product_code, v.sku, v.name, v.variant_kind, v.source_package_description,
+                   u.name AS unit_name, v.conversion_to_base, price.amount_minor AS base_price_vnd,
+                   v.is_active, price.candidate_count
+            FROM shared.product_variants v
+            JOIN scope s ON s.installation_id=v.installation_id
+            JOIN shared.products p ON p.installation_id=v.installation_id AND p.id=v.product_id
+            LEFT JOIN shared.units_of_measure u ON u.installation_id=v.installation_id AND u.id=v.unit_id
+            LEFT JOIN LATERAL (
+              SELECT pi.amount_minor, count(*) OVER () AS candidate_count
+              FROM shared.price_list_items pi
+              JOIN shared.price_lists pl ON pl.installation_id=pi.installation_id AND pl.id=pi.price_list_id
+              WHERE pi.installation_id=v.installation_id AND pi.variant_id=v.id
+                AND pl.list_type='BASE' AND pi.adjustment_type='FIXED_PRICE' AND pl.currency_code='VND'
+                AND pl.is_active AND pi.is_active
+                AND pl.channel_id IS NULL AND pl.customer_group_id IS NULL AND pl.customer_id IS NULL
+                AND (pl.effective_from IS NULL OR pl.effective_from<=transaction_timestamp())
+                AND (pl.effective_to IS NULL OR pl.effective_to>transaction_timestamp())
+                AND (pi.effective_from IS NULL OR pi.effective_from<=transaction_timestamp())
+                AND (pi.effective_to IS NULL OR pi.effective_to>transaction_timestamp())
+                AND pi.min_quantity<=1 AND (pi.max_quantity IS NULL OR pi.max_quantity>=1)
+              ORDER BY pl.priority DESC, COALESCE(pi.effective_from,pl.effective_from) DESC NULLS LAST, pi.created_at DESC, pi.id
+              LIMIT 1
+            ) price ON true
+          )
+          SELECT json_build_object(
+            'scope_count',(SELECT count(*) FROM scope),
+            'as_of',transaction_timestamp(),
+            'products',COALESCE((SELECT json_agg(products ORDER BY code) FROM products),'[]'::json),
+            'variants',COALESCE((SELECT json_agg(variants ORDER BY product_code,sku) FROM variants),'[]'::json)
+          );
+          COMMIT;
+          SQL
+          then
+            echo 'Read-only catalog query failed; no production values printed.'
+            exit 1
+          fi
+          python3 - "$d/catalog.json" <<'PY'
+          import json,sys
+          with open(sys.argv[1],encoding='utf-8') as f:
+              x=json.load(f)
+          if x['scope_count']!=1 or not x['products'] or not x['variants']:
+              raise SystemExit('Catalog scope empty or not unique; no data exported')
+          print('Catalog snapshot scope verified; products=%d; variants=%d' % (len(x['products']),len(x['variants'])))
+          PY
+          cat > "$d/recipient.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIELTCCApWgAwIBAgIUVUZYtmdpCP8pnT1Gwv/POfilHeUwDQYJKoZIhvcNAQEL
+          BQAwJjEkMCIGA1UEAwwbTlBQIGNhdGFsb2cgb25lLXRpbWUgZXhwb3J0MB4XDTI2
+          MTIwMzAxMTAxNFoXDTI2MTIwNjAxMTAxNFowJjEkMCIGA1UEAwwbTlBQIGNhdGFs
+          b2cgb25lLXRpbWUgZXhwb3J0MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKC
+          AYEAzqr+WgxDoj8CyakfCrvwNFX2JOVIpdDxDTBkDCOL0Jm1pMF2kVN0UHmebxN7
+          YIDE/5eFr26ts/Tnzbak32bDOGAv5iVKidh1YU0ImPZ5ZcGU9mFSHXw6wl+RLMn2
+          dMdnjycIuPN6N/HW5zHv+ftdq+y/LPw9mkWKfUaGZ21dbMvZ2iDuiuKsa7RaxWSG
+          r3XajI16zPky5Us34e6q5EIgFOBdfUT3/zGGbAt8E5ITrAxqd/Tg6MReNK4Y0dpL
+          Ph/Mrax1NqzcF4Tslh1WP9DarUvL1NvtNUeX+U5iw5NZ6+4jE8jN+EhBU3EGJQA5
+          geP0t73XiRaMu8jiMPssa25vKIGdgRG+3iy2G16WvbHcsovYMNacMmUiZBnxciEZ
+          gyNalXMz6QS6WQjRHgzVo1s9XiAkDJzwmO3mRrKtZ0SOZsLgnvMjQ4MsnfrgKnEG
+          O7kN5Axu5IwQB4KtxeI72/+CvNAL4+OneyQ7j86VVyvK9w4nz+P+P8/B0qAWOwsG
+          B1G/AgMBAAGjUzBRMB0GA1UdDgQWBBTIFOM4O5ymR8M5N9I3YCztJBf8RTAfBgNV
+          HSMEGDAWgBTIFOM4O5ymR8M5N9I3YCztJBf8RTAPBgNVHRMBAf8EBTADAQH/MA0G
+          CSqGSIb3DQEBCwUAA4IBgQBAPJy1Hou9PppshnY29NPckvQjMOowTpVuEovxb1YO
+          iegKDnG27EjUynQzdgW/5CaXilj5iidNNe4WoK5KOKLkXQb3pcDvD0RV1L7E3pKY
+          cgqLR1AXa/lW0FgC9sDxFdbc7Rte8RnzRSRY6x5DjjSrMmMAwzsr4xIZE59+mpnE
+          nQdEPXq6ADhmAdCTjl0f4/lKJ8ri4FLX/2YBkEBW5KSdJ4eUhFCXlwphPxrf0ygj
+          HZLFoSdmKPHpTLL+7Cs7bFTWQgf+hLjDhNyUP+uoxf2wDTu0SbtVpBstG3Jze4ub
+          jmOPiurl+ttledXdurklHPz7UOdn56YzSKlfj4xJEPoZ/nxOzHacDe0oOcO+yL/w
+          iPbMk9G5AU+zLgKjMzIWvWRQJ7dorubt0uHKvCofIQ1DMMvq1RrZKEEwrz36RPxt
+          M1Vqy3kUrcED4cCXJIRllF/EUlPvxmH8+P+UtdzIwT7HE3tJzVOFqVou6dDh9gLU
+          7utnf7Ji1/9QxBPCg6YakTM=
+          -----END CERTIFICATE-----
+          CERT
+          gzip -n -c "$d/catalog.json" > "$d/catalog.json.gz"
+          openssl cms -encrypt -binary -aes-256-gcm -in "$d/catalog.json.gz" -outform DER -out "$d/catalog.cms" "$d/recipient.pem"
+          test -s "$d/catalog.cms"
+          echo 'Encrypted snapshot generated.'
+      - name: Upload encrypted snapshot only
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-encrypted-20261203
+          path: ${{ runner.temp }}/catalog-export/catalog.cms
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
