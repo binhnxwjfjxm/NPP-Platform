@@ -1,6 +1,10 @@
 name: Company combo sales runtime config
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/company-combo-sales-config-manual.yml'
+      - 'scripts/operations/company-combo-sales-config.py'
   issue_comment:
     types: [created]
 
@@ -8,8 +12,18 @@ permissions:
   contents: read
 
 jobs:
+  verify-config:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/operations/company-combo-sales-config.py --self-test
+
   configure:
     if: >-
+      github.event_name == 'issue_comment' &&
       github.event.issue.number == 5 &&
       github.actor == 'binhnxwjfjxm' &&
       (github.event.comment.body == '/enable-company-combo-sales' ||
