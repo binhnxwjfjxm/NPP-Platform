@@ -10,10 +10,6 @@ permissions:
   contents: read
   issues: write
 
-concurrency:
-  group: company-product-image-r2-config
-  cancel-in-progress: false
-
 jobs:
   configure:
     if: >-
@@ -27,6 +23,11 @@ jobs:
           github.actor == 'khuongbinhinfo-a11y'
         )
       )
+    # Serialize actual Company environment writers with releases and migrations.
+    # Unrelated issue comments must not acquire this shared lock.
+    concurrency:
+      group: vps-production-db-migration
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
