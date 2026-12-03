@@ -14,34 +14,57 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
+      VPS_COMPANY_HOST: ${{ vars.VPS_COMPANY_HOST }}
       VPS_DB_HOST: ${{ vars.VPS_DB_HOST }}
       VPS_SSH_USER: ${{ vars.VPS_SSH_USER }}
     steps:
       - name: Read one catalog snapshot and encrypt before upload
         shell: bash
         env:
+          VPS_COMPANY_SSH_KEY: ${{ secrets.VPS_COMPANY_SSH_KEY }}
           VPS_DB_SSH_KEY: ${{ secrets.VPS_DB_SSH_KEY }}
         run: |
           set -euo pipefail
           umask 077
           d="$RUNNER_TEMP/catalog-export"
           mkdir -m 700 "$d"
-          trap 'rm -f "$d/db.key" "$d/known_hosts" "$d/catalog.json" "$d/catalog.json.gz" "$d/recipient.pem" "$d/error.txt"' EXIT
+          trap 'rm -f "$d/company.key" "$d/company.hosts" "$d/db.key" "$d/known_hosts" "$d/catalog.json" "$d/catalog.json.gz" "$d/recipient.pem" "$d/error.txt"' EXIT
           test -n "$VPS_DB_HOST" && test -n "$VPS_SSH_USER" && test -n "$VPS_DB_SSH_KEY"
           printf '%s\n' "$VPS_DB_SSH_KEY" > "$d/db.key"
           chmod 600 "$d/db.key"
           ssh-keygen -y -f "$d/db.key" >/dev/null
           ssh-keyscan -T 10 -H "$VPS_DB_HOST" > "$d/known_hosts" 2>/dev/null
           test -s "$d/known_hosts"
-          if ! ssh -i "$d/db.key" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" "$VPS_SSH_USER@$VPS_DB_HOST" 'sudo -n -u postgres psql -X -qAt -v ON_ERROR_STOP=1 -P pager=off -d npp_production' > "$d/catalog.json" 2> "$d/error.txt" <<'SQL'
+          test -n "$VPS_COMPANY_HOST" && test -n "$VPS_COMPANY_SSH_KEY"
+          printf '%s\n' "$VPS_COMPANY_SSH_KEY" > "$d/company.key"
+          chmod 600 "$d/company.key"
+          ssh-keygen -y -f "$d/company.key" >/dev/null
+          ssh-keyscan -T 10 -H "$VPS_COMPANY_HOST" > "$d/company.hosts" 2>/dev/null
+          test -s "$d/company.hosts"
+          scope="$(ssh -i "$d/company.key" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/company.hosts" "$VPS_SSH_USER@$VPS_COMPANY_HOST" 'bash -s' 2>"$d/error.txt" <<'REMOTE'
+          set -euo pipefail
+          pid="$(systemctl show -p MainPID --value npp-company-api.service)"
+          test "$pid" -gt 1
+          sudo -n python3 - "$pid" <<'PY'
+          import sys
+          with open('/proc/'+sys.argv[1]+'/environ','rb') as f:
+              matches=[v.split(b'=',1)[1] for v in f.read().split(b'\0') if v.startswith(b'INSTALLATION_ID=')]
+          if len(matches)!=1: raise SystemExit(1)
+          print(matches[0].decode('utf-8'))
+          PY
+          REMOTE
+          )"
+          [[ "$scope" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || { echo 'Invalid runtime installation scope'; exit 1; }
+          echo 'Active company service installation scope verified.'
+          if ! ssh -i "$d/db.key" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" "$VPS_SSH_USER@$VPS_DB_HOST" "sudo -n -u postgres psql -X -qAt -v ON_ERROR_STOP=1 -P pager=off -d npp_production -v catalog_scope='$scope'" > "$d/catalog.json" 2> "$d/error.txt" <<'SQL'
           BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
           SET LOCAL statement_timeout = '45000ms';
           SET LOCAL lock_timeout = '3000ms';
           SET LOCAL TIME ZONE 'Asia/Ho_Chi_Minh';
           WITH scope AS (
-            SELECT min(installation_id) installation_id
+            SELECT DISTINCT installation_id
             FROM shared.products
-            HAVING count(DISTINCT installation_id) = 1
+            WHERE installation_id = :'catalog_scope'
           ), products AS (
             SELECT p.code, p.name, p.catalog_name, c.name AS category, b.name AS brand, p.description, p.is_active
             FROM shared.products p
