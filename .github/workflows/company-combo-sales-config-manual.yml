@@ -1,0 +1,77 @@
+name: Company combo sales runtime config
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  configure:
+    if: >-
+      github.event.issue.number == 5 &&
+      github.actor == 'binhnxwjfjxm' &&
+      (github.event.comment.body == '/enable-company-combo-sales' ||
+      github.event.comment.body == '/disable-company-combo-sales')
+    concurrency:
+      group: vps-production-db-migration
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      VPS_COMPANY_HOST: ${{ vars.VPS_COMPANY_HOST }}
+      VPS_SSH_USER: ${{ vars.VPS_SSH_USER }}
+
+    steps:
+      - name: Checkout exact main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify source and command
+        id: source
+        shell: bash
+        env:
+          COMMAND: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          git fetch --prune --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+          case "$COMMAND" in
+            /enable-company-combo-sales) desired=true ;;
+            /disable-company-combo-sales) desired=false ;;
+            *) exit 1 ;;
+          esac
+          python3 scripts/operations/company-combo-sales-config.py --self-test
+          echo "desired=$desired" >> "$GITHUB_OUTPUT"
+
+      - name: Apply only Company combo sales flag
+        shell: bash
+        env:
+          VPS_COMPANY_SSH_KEY: ${{ secrets.VPS_COMPANY_SSH_KEY }}
+          DESIRED: ${{ steps.source.outputs.desired }}
+        run: |
+          set -euo pipefail
+          test -n "$VPS_COMPANY_HOST"
+          test -n "$VPS_SSH_USER"
+          test -n "$VPS_COMPANY_SSH_KEY"
+          case "$DESIRED" in true|false) ;; *) exit 1 ;; esac
+          umask 077
+          key="$(mktemp)"
+          known="$(mktemp)"
+          trap 'rm -f "$key" "$known"' EXIT
+          printf '%s\n' "$VPS_COMPANY_SSH_KEY" > "$key"
+          ssh-keygen -y -f "$key" >/dev/null
+          ssh-keyscan -T 10 -H "$VPS_COMPANY_HOST" > "$known" 2>/dev/null
+          test -s "$known"
+          ssh_args=(-i "$key" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known")
+          target="$VPS_SSH_USER@$VPS_COMPANY_HOST"
+          release="$(ssh "${ssh_args[@]}" "$target" 'basename "$(readlink -f /srv/npp/company/current)"')"
+          [[ "$release" =~ ^[0-9a-f]{40}$ ]]
+          git cat-file -e "$release^{commit}"
+          git merge-base --is-ancestor "$release" HEAD
+          git diff --quiet "$release" HEAD -- npp-core/api packages package.json package-lock.json Procfile
+          ssh "${ssh_args[@]}" "$target" "sudo -n python3 - '$release' '$DESIRED'" < scripts/operations/company-combo-sales-config.py
