@@ -27,6 +27,7 @@ type Props = {
   canCreate: boolean;
   canUpdate: boolean;
   canConfirm: boolean;
+  comboSalesEnabled?: boolean;
   canAmend: boolean;
   canCancel: boolean;
   canIssueStock: boolean;
@@ -83,6 +84,7 @@ export default function SalesOrderDetail(props: Props) {
   const current = activeVersion(order);
   const comboGroups = current?.comboGroups ?? [];
   const hasCombo = comboGroups.length > 0 || Boolean(current?.comboSnapshotInvalid);
+  const comboActionsAllowed=!current?.comboSnapshotInvalid && (!hasCombo || props.comboSalesEnabled===true);
   const comboByLine = new Map(comboGroups.flatMap((group, index) => group.components.map(component => [component.lineId, { group, index }] as const)));
   const amendment = pendingVersion(order);
   const fulfillment = order.fulfillment;
@@ -121,7 +123,7 @@ export default function SalesOrderDetail(props: Props) {
               Sao chép đơn
             </a>
           ) : null}
-          {order.status === 'confirmed' && isManual && !amendment && props.canAmend ? (
+          {order.status === 'confirmed' && isManual && !amendment && props.canAmend && comboActionsAllowed ? (
             <button type="button" disabled={props.busy || hasIssued} onClick={props.onEditManual}>Sửa đơn</button>
           ) : null}
           {order.status === 'confirmed' && isManual && !amendment && props.canIssueStock ? (
@@ -211,7 +213,7 @@ export default function SalesOrderDetail(props: Props) {
             <span>Chiết khấu <b>{formatMoney(current.discountTotal)} ₫</b></span>
             <span>Thuế <b>{formatMoney(current.taxTotal)} ₫</b></span>
           </div>
-          {hasCombo && <p role="status">Đơn combo chưa được xác nhận để giao hàng. {current.comboSnapshotInvalid ? 'Cần kiểm tra dữ liệu nhóm đã lưu.' : 'Các dòng hàng thành phần giữ nguyên giá đã lưu.'}</p>}
+          {hasCombo && <p role="status">{current.comboSnapshotInvalid ? 'Cần kiểm tra dữ liệu nhóm đã lưu.' : order.status==='draft' ? 'Đơn đang nháp, chưa giữ hàng. Các dòng thành phần giữ nguyên giá đã lưu.' : 'Các dòng hàng thành phần được xử lý kho và công nợ theo giá đã lưu.'}</p>}
           {comboGroups.map((group, index) => <p key={group.groupId}><strong>Combo {index + 1} · {group.sku} — {group.name} × {group.bundleCount} bộ</strong> · {formatMoney(group.components.reduce((sum, row) => sum + Number(row.lineTotal), 0))} ₫</p>)}
           <div className={styles.linesTable} data-testid="sales-order-stock-observation">
             <div className={styles.lineHeader} style={lineGrid}>
@@ -253,8 +255,8 @@ export default function SalesOrderDetail(props: Props) {
         <div className={styles.pendingAmendment}>
           <div><strong>Bản điều chỉnh {amendment.versionNumber} đang nháp</strong><p>{amendment.amendmentReason}</p></div>
           <div className={styles.inlineActions}>
-            {props.canAmend && <button type="button" onClick={props.onEditAmendment}>Sửa bản điều chỉnh</button>}
-            {props.canAmend && <button type="button" className={styles.primaryButton} disabled={props.busy} onClick={props.onConfirmAmendment}>Xác nhận điều chỉnh</button>}
+            {props.canAmend && comboActionsAllowed && !amendment.comboSnapshotInvalid && (!amendment.comboGroups?.length || props.comboSalesEnabled) && <button type="button" onClick={props.onEditAmendment}>Sửa bản điều chỉnh</button>}
+            {props.canAmend && comboActionsAllowed && !amendment.comboSnapshotInvalid && (!amendment.comboGroups?.length || props.comboSalesEnabled) && <button type="button" className={styles.primaryButton} disabled={props.busy} onClick={props.onConfirmAmendment}>Xác nhận điều chỉnh</button>}
           </div>
         </div>
       )}
@@ -263,7 +265,7 @@ export default function SalesOrderDetail(props: Props) {
         {order.status === 'draft' && (
           <div className={styles.inlineActions}>
             {props.canUpdate && <button type="button" onClick={props.onEditDraft}>Sửa đơn nháp</button>}
-            {props.canConfirm && !hasCombo && <button type="button" className={styles.primaryButton} disabled={props.busy} onClick={props.onConfirm}>Xác nhận &amp; cấp số</button>}
+            {props.canConfirm && comboActionsAllowed && <button type="button" className={styles.primaryButton} disabled={props.busy} onClick={props.onConfirm}>Xác nhận &amp; cấp số</button>}
           </div>
         )}
         {isManual && hasIssued && order.status === 'confirmed' && (
@@ -287,7 +289,7 @@ export default function SalesOrderDetail(props: Props) {
             onUpdated={props.onManualOrderUpdated}
           />
         )}
-        {order.status === 'confirmed' && !isManual && !amendment && props.canAmend && (
+        {order.status === 'confirmed' && !isManual && !amendment && props.canAmend && comboActionsAllowed && (
           <div className={styles.reasonRow}>
             <input value={props.amendmentReason} onChange={(event) => props.onAmendmentReason(event.target.value)} placeholder="Lý do điều chỉnh" />
             <button type="button" disabled={props.busy} onClick={props.onCreateAmendment}>Tạo bản điều chỉnh</button>

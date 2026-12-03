@@ -49,8 +49,8 @@ async function priceLists(): Promise<PriceList[]> {
   throw new Error('Danh sách bảng giá vượt giới hạn, vui lòng liên hệ quản trị');
 }
 
-export default function ProductComboWorkspace({ mode, units, onClose, catalogOnly = false }: {
-  mode: 'list' | 'create' | null; units: UnitOfMeasure[]; onClose: () => void; catalogOnly?: boolean;
+export default function ProductComboWorkspace({ mode, units, onClose, catalogOnly = false, imagesEnabled = false, salesEnabled = false }: {
+  mode: 'list' | 'create' | null; units: UnitOfMeasure[]; onClose: () => void; catalogOnly?: boolean; imagesEnabled?: boolean; salesEnabled?: boolean;
 }) {
   const [screen, setScreen] = useState<'list'|'definition'|'prices'>('list');
   const [rows, setRows] = useState<ProductCombo[]>([]);
@@ -205,11 +205,12 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
     setForm({ sku:saved.sku,name:saved.name,barcode:saved.barcode??'',unitId:saved.unitId,taxBasis:saved.taxBasis,isActive:saved.isActive,components:displayComponents(saved.components) });
     setNotice('Đã lưu thông tin combo. Chọn chính sách giá để cấu hình giá bán.');
   }
-  async function stopCombo(combo: ProductCombo) {
-    if (catalogOnly || !window.confirm('Ngừng kinh doanh combo ' + combo.sku + '?')) return;
-    const saved = await mutate<ProductCombo>(PATH+'/'+combo.id,'PATCH',{expectedRevision:combo.revision,isActive:false});
+  async function toggleCombo(combo: ProductCombo) {
+    const active=!combo.isActive;
+    if (catalogOnly || !window.confirm((active?'Đưa vào kinh doanh combo ':'Ngừng kinh doanh combo ') + combo.sku + '?')) return;
+    const saved = await mutate<ProductCombo>(PATH+'/'+combo.id,'PATCH',{expectedRevision:combo.revision,isActive:active});
     setRows(current => current.map(row => row.id===saved.id?saved:row));
-    setNotice('Đã ngừng kinh doanh combo');
+    setNotice(active?'Đã đưa combo vào kinh doanh. Giá bán phụ thuộc thời gian hiệu lực và phạm vi bảng giá.':'Đã ngừng kinh doanh combo');
   }
   function newRule(available: PriceList[]) {
     const base = available.filter(row=>row.is_active && row.list_type==='BASE' && !row.channel_id && !row.customer_id && !row.customer_group_id && !row.channel_ids?.length && !row.customer_group_ids?.length);
@@ -246,9 +247,20 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
   const completeReference = Boolean(referenceAt && form.components.length && form.components.every(row=>reference[row.variantId]));
   const referenceTotal = completeReference?form.components.reduce((sum,row)=>sum+BigInt(reference[row.variantId].lineTotalMinor),0n).toString():null;
   const chosenList = lists.find(row=>row.id===ruleForm.priceListId);
+  const priceTime=Date.now();
+  function ruleStatus(row: ComboPriceItem) {
+    if(!row.isActive)return 'Ngừng áp dụng';
+    const list=lists.find(item=>item.id===row.priceListId);
+    if(!list?.is_active)return 'Bảng giá chưa hoạt động';
+    const starts=[row.effectiveFrom,list.effective_from].filter(Boolean).map(value=>new Date(value!).getTime());
+    const ends=[row.effectiveTo,list.effective_to].filter(Boolean).map(value=>new Date(value!).getTime());
+    if(ends.some(value=>priceTime>=value))return 'Hết hạn';
+    if(starts.some(value=>priceTime<value))return 'Chưa đến hạn';
+    return 'Có hiệu lực';
+  }
   const field = (key: 'sku'|'name'|'barcode'|'unitId'|'taxBasis', value: string) => setForm(current=>({...current,[key]:value}));
   return <Modal open={mode!==null} onClose={close} title={screen==='list'?'Danh sách combo':screen==='prices'?'Chính sách giá — '+selected?.sku:selected?'Sửa combo — '+selected.sku:'Thêm combo'} size="workspace" testId="combo-workspace"
-    description={catalogOnly ? "Thiết lập thử combo và giá. Chỉ lưu trạng thái ngừng kinh doanh; chưa mở bán, xuất kho hoặc tải ảnh." : "Thiết lập combo từ hàng hóa thực tế. Chưa hỗ trợ chốt đơn hoặc giao combo."}>
+    description={catalogOnly ? "Thiết lập thử combo và giá. Chưa mở bán, xuất kho hoặc tải ảnh." : salesEnabled ? "Thiết lập combo từ hàng hóa thực tế. Bật kinh doanh để tìm trên đơn bán; giá phụ thuộc hiệu lực bảng giá." : "Thiết lập combo trong môi trường thử nghiệm."}>
     <div className={layout.workspace} aria-busy={busy}>
       {error?<div className={styles.errorBanner} role="alert">{error}</div>:null}
       {notice?<div className={styles.noticeBanner} role="status">{notice}</div>:null}
@@ -262,10 +274,10 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
           <button type="button" className={styles.primaryButton} disabled={busy} onClick={()=>{setError('');setNotice('');startCreate();}}>Thêm combo</button>
         </form>
         <div className={styles.tableWrapper}><table className={layout.table}><thead><tr><th>Mã combo</th><th>Tên</th><th>ĐVT</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>
-          {rows.map(row=><tr key={row.id} data-testid={'combo-row-'+row.sku}><td>{row.sku}</td><td>{row.name}</td><td>{row.unitName}</td><td>{row.isActive?'Đang kinh doanh':'Ngừng kinh doanh'}</td><td className={layout.actions}>
+          {rows.map(row=><tr key={row.id} data-testid={'combo-row-'+row.sku}><td>{row.sku}</td><td>{row.name}</td><td>{row.unitName}</td><td>{row.isActive?'Đang kinh doanh':catalogOnly?'Chưa mở bán':'Ngừng kinh doanh'}</td><td className={layout.actions}>
             <button type="button" disabled={busy || (catalogOnly && row.isActive)} className={styles.secondaryButton} onClick={()=>void run(()=>openDefinition(row.id))}>Sửa</button>
             <button type="button" disabled={busy || (catalogOnly && row.isActive)} className={styles.secondaryButton} onClick={()=>void run(()=>openPrices(row.id))}>Giá</button>
-            {row.isActive && !catalogOnly?<button type="button" disabled={busy} className={styles.secondaryButton} onClick={()=>void run(()=>stopCombo(row))}>Ngừng</button>:null}
+            {!catalogOnly?<button type="button" disabled={busy} className={styles.secondaryButton} onClick={()=>void run(()=>toggleCombo(row))}>{row.isActive?'Ngừng kinh doanh':'Đưa vào kinh doanh'}</button>:null}
           </td></tr>)}
           {!rows.length?<tr><td colSpan={5}>{busy?'Đang tải…':'Không có combo phù hợp'}</td></tr>:null}
         </tbody></table></div>
@@ -283,7 +295,7 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
             {catalogOnly ? <label>Trạng thái<input readOnly value="Chưa mở bán (thiết lập thử)" /><small>Vẫn lưu được combo và giá. Chức năng bán hàng sẽ mở sau khi nghiệm thu.</small></label> : <label>Trạng thái<select value={form.isActive?'active':'inactive'} onChange={event=>setForm(current=>({...current,isActive:event.target.value==='active'}))}><option value="inactive">Ngừng kinh doanh</option><option value="active">Đang kinh doanh</option></select></label>}
           </div>
         </fieldset>
-        {catalogOnly ? <p>Ảnh combo sẽ mở sau khi nghiệm thu kho ảnh.</p> : <ProductComboImageControl key={selected?.id ?? 'new'} combo={selected} busy={busy} run={run}
+        {!imagesEnabled ? <p>Ảnh combo sẽ mở sau khi nghiệm thu kho ảnh.</p> : <ProductComboImageControl key={selected?.id ?? 'new'} combo={selected} busy={busy} run={run}
           onSaved={combo=>{setSelected(combo);setRows(current=>current.map(row=>row.id===combo.id?combo:row));setNotice('Đã cập nhật ảnh combo');}} />}
         <fieldset disabled={busy} className={layout.section}><legend>Thành phần trong một bộ</legend>
           <div className={layout.componentSearch} onBlur={event=>{if (!event.currentTarget.contains(event.relatedTarget)) setComponentSearchOpen(false);}}>
@@ -310,9 +322,9 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
         <div className={layout.actions}><button type="button" data-testid="save-combo" className={styles.primaryButton} disabled={busy||!canSave} onClick={()=>void run(saveDefinition)}>{busy?'Đang xử lý…':'Lưu combo'}</button></div>
       </>:null}
       {screen==='prices'?<>
-        <p>Giá nền chung áp dụng cho mọi kênh và khách nếu không có quy tắc riêng. Phạm vi, ưu tiên và cách cộng dồn lấy từ bảng giá hiện có của Công Ty.</p>
+        <p>Giá nền chung áp dụng cho mọi kênh và khách nếu không có quy tắc riêng. Bật chính sách không có nghĩa là đã đến hạn. Giá thực tế còn phụ thuộc phạm vi, thời hạn và ưu tiên của bảng giá Công Ty.</p>
         <div className={styles.tableWrapper}><table className={layout.table}><thead><tr><th>Bảng giá</th><th>Chính sách</th><th>Mức giá</th><th>Số bộ</th><th>Hiệu lực (giờ VN)</th><th>Trạng thái</th><th></th></tr></thead><tbody>
-          {rules.map(row=><tr key={row.id}><td>{lists.find(list=>list.id===row.priceListId)?.name??'Bảng giá không còn hiển thị'}</td><td>{ADJUSTMENTS[row.adjustmentType]}</td><td>{isPercent(row.adjustmentType)?percentValue(row.rateBps)+'%':row.amountMinor===null?'—':money(row.amountMinor)}</td><td>Từ {displayQuantity(row.minQuantity)}{row.maxQuantity===null?' (không giới hạn)': ' đến '+displayQuantity(row.maxQuantity)+' (bao gồm)'}</td><td>{toVnTime(row.effectiveFrom).replace('T',' ')||'Không giới hạn'} — {toVnTime(row.effectiveTo).replace('T',' ')||'Không giới hạn'}</td><td>{row.isActive?'Đang áp dụng':'Ngừng áp dụng'}</td><td><button type="button" className={styles.secondaryButton} disabled={busy} onClick={()=>editRule(row)}>Sửa</button></td></tr>)}
+          {rules.map(row=><tr key={row.id}><td>{lists.find(list=>list.id===row.priceListId)?.name??'Bảng giá không còn hiển thị'}</td><td>{ADJUSTMENTS[row.adjustmentType]}</td><td>{isPercent(row.adjustmentType)?percentValue(row.rateBps)+'%':row.amountMinor===null?'—':money(row.amountMinor)}</td><td>Từ {displayQuantity(row.minQuantity)}{row.maxQuantity===null?' (không giới hạn)': ' đến '+displayQuantity(row.maxQuantity)+' (bao gồm)'}</td><td>{toVnTime(row.effectiveFrom).replace('T',' ')||'Không giới hạn'} — {toVnTime(row.effectiveTo).replace('T',' ')||'Không giới hạn'}</td><td>{ruleStatus(row)}</td><td><button type="button" className={styles.secondaryButton} disabled={busy} onClick={()=>editRule(row)}>Sửa</button></td></tr>)}
           {!rules.length?<tr><td colSpan={7}>Chưa có chính sách giá</td></tr>:null}
         </tbody></table></div>
         <fieldset disabled={busy} className={layout.section}><legend>{editingRule?'Sửa chính sách giá':'Thêm chính sách giá'}</legend><div className={styles.formGrid}>
@@ -323,7 +335,7 @@ export default function ProductComboWorkspace({ mode, units, onClose, catalogOnl
           <label>Tối đa số bộ (bao gồm)<input inputMode="numeric" value={ruleForm.max} placeholder="Không giới hạn" onChange={event=>setRuleForm(current=>({...current,max:event.target.value}))} /></label>
           <label>Từ thời điểm (giờ VN)<input type="datetime-local" step="1" value={ruleForm.from} onChange={event=>setRuleForm(current=>({...current,from:event.target.value}))} /></label>
           <label>Đến trước thời điểm (giờ VN)<input type="datetime-local" step="1" value={ruleForm.to} onChange={event=>setRuleForm(current=>({...current,to:event.target.value}))} /></label>
-          <label>Trạng thái<select value={ruleForm.isActive?'active':'inactive'} onChange={event=>setRuleForm(current=>({...current,isActive:event.target.value==='active'}))}><option value="active">Đang áp dụng</option><option value="inactive">Ngừng áp dụng</option></select></label>
+          <label>Trạng thái<select value={ruleForm.isActive?'active':'inactive'} onChange={event=>setRuleForm(current=>({...current,isActive:event.target.value==='active'}))}><option value="active">Bật chính sách giá</option><option value="inactive">Ngừng áp dụng</option></select></label>
         </div><div className={layout.actions}><button type="button" className={styles.primaryButton} data-testid="save-combo-price" disabled={(catalogOnly && selected?.isActive !== false)||!ruleForm.priceListId||!ruleForm.value.trim()} onClick={()=>void run(saveRule)}>Lưu chính sách giá</button>{editingRule?<button type="button" className={styles.secondaryButton} onClick={()=>newRule(lists)}>Thêm quy tắc khác</button>:null}</div></fieldset>
       </>:null}
     </div>

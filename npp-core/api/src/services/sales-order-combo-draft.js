@@ -7,6 +7,7 @@ import { storedVnd } from './sales-order-saved-price.js';
 import { validateComboMoneyPrecision } from './product-combo-math.js';
 import { retailComboPreviewEnabled } from './retail-combos.js';
 import { getSalesChannelByCode } from '../db/repositories/system-sales-channel.js';
+import { companyComboSalesEnabled, companyComboPreviewEnabled } from './company-combo-policy.js';
 
 // Version-local, server-owned group metadata on the existing commercial trace.
 // The physical order line is the only financial/stock line. No synthetic SKU.
@@ -23,23 +24,17 @@ const sameDecimal = (a,b) => {
 };
 
 function enabled(requestContext) {
-  // Company-only gate. Retail must use its own Lot D gate even when a
-  // bootstrap test principal is supplied. Neither gate enables production.
-  return requestContext?.sourceApp !== 'retail-web'
-    && ['development','test'].includes(process.env.NODE_ENV)
-    && process.env.NPP_COMBO_LOT_B_PREVIEW === 'true'
-    && (requestContext?.sourceApp === 'npp-operations-web'
-      || (process.env.NODE_ENV === 'test' && requestContext?.roles?.includes('bootstrap')));
+  return companyComboSalesEnabled(requestContext) || companyComboPreviewEnabled(requestContext);
 }
-// Lot C may exercise confirmation in isolated tests only. Neither flag
-// enables production, and the Lot B switch alone cannot authorize confirm.
+// Company release is independent of the existing isolated Lot C/D gates.
 export function comboLifecyclePreviewEnabled(requestContext) {
-  return process.env.NODE_ENV === 'test'
+  const allowed=companyComboSalesEnabled(requestContext) || (
+    process.env.NODE_ENV === 'test'
     && process.env.NPP_COMBO_LOT_C_PREVIEW === 'true'
     && (requestContext?.sourceApp === 'retail-web'
       ? retailComboPreviewEnabled(requestContext) && process.env.NPP_COMBO_LOT_D_CHECKOUT_PREVIEW === 'true'
-      : enabled(requestContext))
-    && ['core.product.read','core.price.read','core.inventory.read','core.sales-order.confirm']
+      : companyComboPreviewEnabled(requestContext)));
+  return allowed && ['core.product.read','core.price.read','core.inventory.read','core.sales-order.confirm']
       .every(permission => requestContext.permissions?.includes(permission));
 }
 // The authenticated Retail principal may confirm only its canonical pickup
@@ -198,8 +193,8 @@ export async function prepareComboDraftGroups(client,{requestContext,payload,sou
   const draftEnabled = retail ? retailComboPreviewEnabled(requestContext) : enabled(requestContext);
   if (!allowCombo || !draftEnabled || String(payload.sourceType??'MANUAL').toUpperCase()!=='MANUAL'
     || (sourceVersion && sourceVersion.sourceType!=='MANUAL')
-    || (sourceVersion && sourceVersion.status!=='draft')) {
-    return failure('COMBO_DRAFT_FORBIDDEN','Chức năng lưu combo chỉ được mở trong môi trường thử nghiệm được cấp phép');
+    || (sourceVersion && sourceVersion.status!=='draft' && !(sourceVersion.status==='confirmed' && companyComboSalesEnabled(requestContext)))) {
+    return failure('COMBO_DRAFT_FORBIDDEN','Chức năng lưu hoặc điều chỉnh combo chưa được mở cho yêu cầu này');
   }
   if (!['core.product.read','core.price.read','core.inventory.read'].every(permission=>requestContext.permissions?.includes(permission))) {
     return failure('COMBO_DRAFT_FORBIDDEN','Không có quyền xem hàng hóa, giá hoặc tồn kho của combo');

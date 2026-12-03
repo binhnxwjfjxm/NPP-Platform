@@ -9,7 +9,7 @@ type Context = { params: { segments?: string[] } };
 async function handle(request: NextRequest, context: Context, method: 'GET' | 'POST' | 'PATCH') {
   const requestId = resolveProductRequestId(request.headers.get('x-request-id'));
   const headers = { 'Cache-Control': 'no-store', 'x-request-id': requestId };
-  const catalogMode = comboCatalogMode();
+  const catalogMode = await comboCatalogMode(requestId);
   if (catalogMode === 'off') {
     return NextResponse.json({ error: { code: 'COMBO_PREVIEW_DISABLED', message: 'Chức năng combo chưa được mở', retryable: false }, requestId }, { status: 404, headers });
   }
@@ -23,8 +23,8 @@ async function handle(request: NextRequest, context: Context, method: 'GET' | 'P
     return NextResponse.json({ error: { code: 'COMBO_CATALOG_TRIAL_RESTRICTED', message: 'Đợt thiết lập thử chỉ cho lưu combo ngừng kinh doanh và cấu hình giá; chưa mở bán.', retryable: false }, requestId }, { status: 409, headers });
   }
   try {
-    const data = await requestProductCombo(method, segments, requestId, request.nextUrl.searchParams, body, request.headers.get('idempotency-key') ?? undefined, catalogMode === 'catalog-only');
-    return NextResponse.json({ data, requestId }, { status: method === 'POST' && context.params.segments?.[1] !== 'preview' ? 201 : 200, headers });
+    const data = await requestProductCombo(method, segments, requestId, request.nextUrl.searchParams, body, request.headers.get('idempotency-key') ?? undefined, catalogMode === 'catalog-only', catalogMode === 'sales');
+    return NextResponse.json({ data, requestId }, { status: method === 'POST' && segments[1] !== 'preview' && segments[0] !== 'sale-search' ? 201 : 200, headers });
   } catch (error) {
     const normalized = normalizeProductGatewayError(error);
     return NextResponse.json({ error: { code: normalized.code, message: normalized.publicMessage, retryable: normalized.retryable, details: normalized.details }, requestId }, { status: normalized.statusCode, headers });

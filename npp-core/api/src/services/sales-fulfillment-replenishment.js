@@ -155,10 +155,10 @@ export async function replenishPendingHoldScopes(client, {
       // Reuse the canonical guard and quantity reconciliation, under the same
       // transaction and warehouse/SKU advisory lock as Sales confirmation.
       const result = await reconcileDemandHold(client, {
-        installationId, demandId: item.id, actorId,
+        installationId, demandId: item.id, actorId, onlyIncrease: true,
       });
       if (!result.ok) throw new Error(`FULFILLMENT_REPLENISHMENT_FAILED:${result.code}`);
-      updatedLines += 1;
+      if (result.changed) updatedLines += 1;
     }
   }
   return Object.freeze({ updatedLines });

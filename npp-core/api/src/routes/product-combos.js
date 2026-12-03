@@ -3,6 +3,7 @@ import { sendJson, sendSuccess, sendError } from '../http-utils.js';
 import { readJsonBody, normalizeIdempotencyKey } from '../idempotency.js';
 import { buildAuditRecord, insertAuditRecord, withAuditOutboxTransaction } from '../audit-outbox.js';
 import * as service from '../services/product-combos.js';
+import { companyComboSalesEnabled, companyComboPreviewEnabled } from '../services/company-combo-policy.js';
 import { readComboImageUpload, comboImagePreviewEnabled, comboImageStorageFactory, COMBO_IMAGE_MAX_BYTES } from './product-combo-image-input.js';
 import { createHash } from 'node:crypto';
 
@@ -84,7 +85,9 @@ export async function handleProductComboRoutes(req,res,options) {
   const rawPath=url.pathname;
   const trialRoot='/api/products/combos/catalog-trial';
   const catalogOnly=rawPath===trialRoot || rawPath.startsWith(trialRoot+'/');
-  const path=catalogOnly ? '/api/products/combos'+rawPath.slice(trialRoot.length) : rawPath;
+  const salesRoot='/api/products/combos/company-sales';
+  const companySales=rawPath===salesRoot || rawPath.startsWith(salesRoot+'/');
+  const path=catalogOnly ? '/api/products/combos'+rawPath.slice(trialRoot.length) : companySales ? '/api/products/combos'+rawPath.slice(salesRoot.length) : rawPath;
   if (path!=='/api/products/combos' && !path.startsWith('/api/products/combos/')) return false;
   res.setHeader('Cache-Control','no-store');
   const match=path.match(/^\/api\/products\/combos(?:\/([^/]+)(?:\/(preview|prices|image)(?:\/([^/]+))?)?)?$/);
@@ -96,17 +99,26 @@ export async function handleProductComboRoutes(req,res,options) {
   }
   const context=options.createContext({config:options.config,principal:auth.principal,requestId:options.requestId,receivedAt:options.receivedAt});
   const id=match?.[1],sub=match?.[2],itemId=match?.[3];
+  const capability=id==='capability' && !sub && !catalogOnly && !companySales;
+  const saleSearch=id==='sale-search' && !sub && !catalogOnly;
+  if (capability) {
+    if (method!=='GET') {sendError(res,error('METHOD_NOT_ALLOWED','Phương thức không được hỗ trợ',405),options.requestId,options.receivedAt);return true;}
+    if (!options.authorize(context,options.PERMISSIONS.coreProductRead).ok) {sendFailure(res,options,{code:'FORBIDDEN',message:'Không có quyền xem combo'});return true;}
+    sendSuccess(res,{salesEnabled:companyComboSalesEnabled(context)},options.requestId,options.receivedAt);return true;
+  }
+  if (companySales && (!companyComboSalesEnabled(context) || sub==='image')) {sendError(res,error('COMBO_PREVIEW_DISABLED','Chức năng bán combo Công Ty chưa được mở',404),options.requestId,options.receivedAt);return true;}
+  if (saleSearch && (!companySales && !companyComboPreviewEnabled(context))) {sendError(res,error('COMBO_PREVIEW_DISABLED','Chức năng tìm combo chưa được mở',404),options.requestId,options.receivedAt);return true;}
   const componentSearch=id==='components' && !sub;
-  const valid=match && (!componentSearch || method==='GET') && ((!id&&['GET','POST'].includes(method)) || (id&&!sub&&['GET','PATCH'].includes(method)) ||
+  const valid=match && (!componentSearch || method==='GET') && (saleSearch ? method==='POST' : ((!id&&['GET','POST'].includes(method)) || (id&&!sub&&['GET','PATCH'].includes(method)) ||
     (id&&sub==='preview'&&!itemId&&method==='POST') ||
     (id&&sub==='image'&&!itemId&&['GET','PUT','DELETE'].includes(method)) ||
-    (id&&sub==='prices'&&((!itemId&&['GET','POST'].includes(method))||(itemId&&method==='PATCH'))));
+    (id&&sub==='prices'&&((!itemId&&['GET','POST'].includes(method))||(itemId&&method==='PATCH')))));
   const trialMutation=!componentSearch && (method==='POST' && !id || method==='PATCH' && id && !sub || sub==='prices' && ['POST','PATCH'].includes(method));
   if(!valid || (catalogOnly && !trialMutation)){sendError(res,error('METHOD_NOT_ALLOWED','Phương thức không được hỗ trợ',405),options.requestId,options.receivedAt);return true;}
-  const read=method==='GET'||sub==='preview';
+  const read=method==='GET'||sub==='preview'||saleSearch;
   const permissions=[read||sub==='prices'?options.PERMISSIONS.coreProductRead:options.PERMISSIONS.coreProductWrite];
-  if(sub==='prices'||sub==='preview') permissions.push(read?options.PERMISSIONS.corePriceRead:options.PERMISSIONS.corePriceWrite);
-  if(sub==='preview') permissions.push(options.PERMISSIONS.coreInventoryRead);
+  if(sub==='prices'||sub==='preview'||saleSearch) permissions.push(read?options.PERMISSIONS.corePriceRead:options.PERMISSIONS.corePriceWrite);
+  if(sub==='preview'||saleSearch) permissions.push(options.PERMISSIONS.coreInventoryRead);
   if(permissions.some(permission=>!permission||!options.authorize(context,permission).ok)){
     sendFailure(res,options,{code:'FORBIDDEN',message:'Không có quyền thao tác combo'});return true;
   }
@@ -141,7 +153,11 @@ export async function handleProductComboRoutes(req,res,options) {
   try{
     if(read){
       const result=await readOnly(options.getPool(),client=>{
-        if(sub==='preview')return service.previewCombo(client,{requestContext:context,id,payload});
+        if(saleSearch)return service.searchCompanyComboSales(client,{requestContext:context,payload});
+        if(sub==='preview') {
+          if(companySales && (!payload || typeof payload!=='object' || Array.isArray(payload) || Object.keys(payload).some(key=>!['warehouseId','bundleCount','channelId','customerId'].includes(key)))) return {ok:false,code:'INVALID_COMBO_PREVIEW',message:'Thông tin xem giá combo không hợp lệ'};
+          return service.previewCombo(client,{requestContext:context,id,payload});
+        }
         if(sub==='prices')return service.listComboPriceItems(client,base);
         if(componentSearch)return service.searchComboComponents(client,{...base,search:url.searchParams.get('search')??'',limit:Number(url.searchParams.get('limit')??30),offset:Number(url.searchParams.get('offset')??0)});
         if(id)return service.getCombo(client,base);

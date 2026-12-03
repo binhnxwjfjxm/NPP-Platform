@@ -28,7 +28,8 @@ test('F3 dùng lại tìm hàng hiện hữu, Enter thêm hàng và giữ focus 
   assert.ok(form.includes("productSearch?.setAttribute('aria-keyshortcuts', 'F3')"));
   assert.ok(commercial.includes('function handleSkuKeyDown'));
   assert.match(commercial, /event\.key === 'ArrowDown'[\s\S]*?event\.key === 'ArrowUp'[\s\S]*?event\.key === 'Enter'/);
-  assert.ok(commercial.includes('void addSku(skuResults[activeSkuIndex]);'));
+  assert.ok(commercial.includes('else void addSku(row.option);'));
+  assert.ok(commercial.includes("if (row.kind === 'COMBO') chooseCombo(row.option);"));
   assert.ok(commercial.includes('focusLineQuantity(pending.clientLineId);'));
 });
 

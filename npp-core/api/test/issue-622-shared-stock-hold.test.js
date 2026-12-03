@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import {
   formatHoldQuantity,
   parseHoldQuantity,
+  loadDemandHoldAvailability,
 } from '../src/services/sales-fulfillment-hold.js';
 
 test('shared stock hold keeps exact quantity arithmetic', () => {
@@ -53,8 +54,49 @@ test('current demand is not counted as stock held by other orders', () => {
   );
   assert.match(hold, /other\.id <> \$2/);
   assert.match(hold, /const availableForDemand = allocated \+ free/);
-  assert.match(hold, /const heldByOthers = onHand > availableForDemand/);
+  // Warehouse holds and combo eligibility are different quantities: expired
+  // or quarantined stock must not be labelled as held by another order.
+  assert.match(hold, /const warehouseCapacity = allocated \+ warehouseFree/);
+  assert.match(hold, /const heldByOthers = onHand > warehouseCapacity \? onHand - warehouseCapacity : 0n/);
   assert.match(hold, /capacityBaseQuantity: formatHoldQuantity\(availableForDemand\)/);
+});
+
+test('combo eligibility caps available stock without inflating other orders holds', async () => {
+  for (const combo of [false, true]) {
+    let eligibilityReads = 0;
+    const client = {
+      async query(sql, params) {
+        if (sql.includes('SELECT demand.*, line.pricing_trace_snapshot')) {
+          assert.deepEqual(params, ['installation', 'demand']);
+          return { rows: [{
+            id: 'demand', warehouse_id: 'warehouse', base_variant_id: 'sku',
+            allocated_base_quantity: '2',
+            pricing_trace_snapshot: combo ? [{ kind: 'COMBO_COMPONENT_V1' }] : [],
+          }] };
+        }
+        if (sql.includes('WITH inventory_scope AS')) {
+          assert.deepEqual(params, ['installation', 'demand', 'warehouse', 'sku']);
+          return { rows: [{
+            on_hand_quantity: '20', total_held_quantity: '10', free_quantity: '10',
+          }] };
+        }
+        if (sql.includes('WITH requested AS')) {
+          eligibilityReads += 1;
+          assert.deepEqual(params, ['installation', 'warehouse', ['sku'], null, 'demand']);
+          return { rows: [{ available_quantity: '3' }] };
+        }
+        assert.fail('Unexpected stock availability query');
+      },
+    };
+    const result = await loadDemandHoldAvailability(client, {
+      installationId: 'installation', demandId: 'demand',
+    });
+    assert.equal(result.onHandBaseQuantity, '20.000000000000');
+    assert.equal(result.heldByOthersBaseQuantity, '8.000000000000');
+    assert.equal(result.freeBaseQuantity, combo ? '3.000000000000' : '10.000000000000');
+    assert.equal(result.holdCapacityBaseQuantity, combo ? '5.000000000000' : '12.000000000000');
+    assert.equal(eligibilityReads, combo ? 1 : 0);
+  }
 });
 
 test('manual quick edit replaces the active hold instead of stacking stale demand', () => {

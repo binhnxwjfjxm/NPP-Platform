@@ -1,27 +1,24 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { ComboDraft, ComboOrderContext, ComboQuote } from '../../../lib/sales-order-combo-types';
 import { comboContextKey, currentComboQuote } from '../../../lib/sales-order-combo-types';
 import { apiRequest, formatMoney, formatQuantity } from './sales-order-ui';
 import styles from './sales-orders.module.css';
 import comboStyles from './sales-order-combo.module.css';
 
-type CatalogCombo = { id: string; sku: string; name: string; isActive: boolean };
 type Props = {
   groups: ComboDraft[];
   context: ComboOrderContext;
   disabled: boolean;
+  salesEnabled?: boolean;
   onChange: (groups: ComboDraft[]) => void;
   onPending: (pending: boolean) => void;
   groupTotals: Record<string, string>;
 };
 
-export default function SalesOrderComboEditor({ groups, context, disabled, onChange, onPending, groupTotals }: Props) {
-  const [search, setSearch] = useState('');
-  const [results, setResults] = useState<CatalogCombo[]>([]);
-  const [selected, setSelected] = useState('');
-  const [count, setCount] = useState('1');
+export default function SalesOrderComboEditor({ groups, context, disabled, salesEnabled, onChange, onPending, groupTotals }: Props) {
+  const pendingRef = useRef(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const ready = Boolean(context.warehouseId && context.channelId
@@ -29,13 +26,14 @@ export default function SalesOrderComboEditor({ groups, context, disabled, onCha
     && context.priceSelectionMode === 'STANDARD');
 
   async function run(action: () => Promise<void>) {
-    if (pending || disabled) return;
+    if (pendingRef.current || disabled) return;
+    pendingRef.current = true;
     setPending(true);
     onPending(true);
     setError('');
     try { await action(); }
     catch (error) { setError(error instanceof Error ? error.message : 'Không tải được dữ liệu combo.'); }
-    finally { setPending(false); onPending(false); }
+    finally { pendingRef.current = false; setPending(false); onPending(false); }
   }
   function quote(id: string, bundleCount: string) {
     if (!ready) throw new Error('Chọn khách hàng, kho và kênh bán trước khi xem giá combo.');
@@ -44,19 +42,6 @@ export default function SalesOrderComboEditor({ groups, context, disabled, onCha
       method: 'POST',
       body: JSON.stringify({ bundleCount, warehouseId: context.warehouseId, channelId: context.channelId, customerId: context.customerId }),
     });
-  }
-  async function searchCombos() {
-    const list = await apiRequest<CatalogCombo[]>('/api/products/combos?search=' + encodeURIComponent(search.trim()) + '&limit=50');
-    const active = list.filter(combo => combo.isActive);
-    setResults(active);
-    setSelected(active.length === 1 ? active[0].id : '');
-    if (!active.length) setError('Không tìm thấy combo đang kinh doanh.');
-  }
-  async function addCombo() {
-    const reviewed = await quote(selected, count);
-    onChange([...groups, { key: crypto.randomUUID(), bundleCount: reviewed.bundleCount, quote: reviewed, contextKey: comboContextKey(context) }]);
-    setSelected('');
-    setCount('1');
   }
   async function refresh(group: ComboDraft) {
     const original = group.original;
@@ -67,18 +52,7 @@ export default function SalesOrderComboEditor({ groups, context, disabled, onCha
   return (
     <section className={comboStyles.panel} aria-label="Combo trong đơn" data-testid="sales-order-combo-editor">
       <h3>Combo trong đơn</h3>
-      <p>Giá và hàng thành phần do Công Ty xác định. Đơn combo chỉ được lưu nháp, chưa giữ hàng hoặc xuất kho.</p>
-      <fieldset disabled={disabled || pending} className={comboStyles.fields}>
-        <label> Tìm combo<input value={search} onChange={event => setSearch(event.target.value)} placeholder="Mã, tên hoặc mã vạch combo" /></label>
-        <button type="button" className={styles.linkButton} onClick={() => void run(searchCombos)}>Tìm combo</button>
-        <label>Chọn combo<select aria-label="Chọn combo" value={selected} onChange={event => setSelected(event.target.value)}>
-          <option value="">Chọn combo</option>
-          {results.map(combo => <option key={combo.id} value={combo.id}>{combo.sku} — {combo.name}</option>)}
-        </select></label>
-        <label>Số bộ<input inputMode="numeric" value={count} onChange={event => setCount(event.target.value)} /></label>
-        <button type="button" disabled={!ready || !selected} className={styles.primaryButton} onClick={() => void run(addCombo)}>Xem giá và thêm combo</button>
-      </fieldset>
-      {!ready && <p>Chọn khách hàng, kho và bảng giá hiện hành để thêm combo.</p>}
+      <p>Chọn combo ngay tại Tìm hàng nhanh. {salesEnabled ? 'Giá và hàng thành phần do Công Ty xác định; giữ hàng theo từng SKU khi xác nhận đơn.' : 'Chế độ thử chỉ lưu nháp, chưa giữ hàng hoặc xuất kho.'}</p>
       {pending && <p role="status">Đang tải giá combo…</p>}
       {error && <p role="alert" className={styles.priceNotice}>{error}</p>}
       {groups.map((group, index) => {

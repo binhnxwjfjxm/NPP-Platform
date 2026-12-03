@@ -273,7 +273,11 @@ export function importProductUnits<T>(requestId: string, body: unknown, key?: st
 }
 
 
-// Lot B management only. No generic proxy and no sales mutation.
+export function getCompanyComboCapability(requestId: string) {
+  return req<{salesEnabled:boolean}>({method:'GET',path:'/api/products/combos/capability',requestId});
+}
+
+// Explicit catalog, quote and bounded sales-search routes; no generic proxy.
 export function requestProductCombo<T>(
   method: 'GET' | 'POST' | 'PATCH',
   segments: readonly string[],
@@ -282,6 +286,7 @@ export function requestProductCombo<T>(
   body: unknown,
   key?: string,
   catalogOnly = false,
+  companySales = false,
 ): Promise<T> {
   let path = '/api/products/combos';
   const [id, sub, ruleId] = segments;
@@ -291,6 +296,10 @@ export function requestProductCombo<T>(
   } else if (id === 'components') {
     if (segments.length !== 1 || method !== 'GET') throw badPath();
     path += '/components';
+  } else if (id === 'sale-search') {
+    if (segments.length !== 1 || method !== 'POST' || !body || typeof body !== 'object' || Array.isArray(body)
+      || Object.keys(body).some(field=>!['search','warehouseId','channelId','customerId','limit'].includes(field))) throw badPath();
+    path += '/sale-search';
   } else {
     path += '/' + uuid(id, 'INVALID_COMBO_ID', 'Mã combo không hợp lệ');
     if (segments.length === 1) {
@@ -311,10 +320,11 @@ export function requestProductCombo<T>(
   // The server-selected trial endpoint fails closed on an older API release.
   // Never forward a production trial write to the unrestricted ordinary path.
   if (catalogOnly && method !== 'GET') {
-    if (sub === 'preview') throw badPath();
+    if (sub === 'preview' || id === 'sale-search') throw badPath();
     path = '/api/products/combos/catalog-trial' + path.slice('/api/products/combos'.length);
   }
+  if (companySales) path = '/api/products/combos/company-sales' + path.slice('/api/products/combos'.length);
   return req<T>({ method, path, requestId, searchParams: method === 'GET' ? searchParams : undefined,
     body: method === 'GET' ? undefined : body,
-    idempotencyKey: method === 'GET' || sub === 'preview' ? undefined : requiredMutationKey(key, 'product-combo-save') });
+    idempotencyKey: method === 'GET' || sub === 'preview' || id === 'sale-search' ? undefined : requiredMutationKey(key, 'product-combo-save') });
 }

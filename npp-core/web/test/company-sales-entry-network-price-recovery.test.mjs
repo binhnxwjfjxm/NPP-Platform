@@ -43,8 +43,8 @@ test('pricing/reprice failures never appear as a payable 0 total', () => {
   assert.match(form, /const unresolvedPriceLines = useMemo\(/);
   assert.match(form, /const priceReady = hasConfirmedLinePrice\(line\);/);
   assert.match(form, /priceReady \? vnd\(estimate\.details\[index\]\?\.total \?\? 0n\) : '—'/);
-  assert.match(form, /\(unresolvedPriceLines\.length \|\| comboStale \|\| comboPending\) \? 'Chưa đủ giá' : vnd\(estimate\.total\)/);
-  assert.match(form, /if \(comboPending \|\| comboStale\) return 'Hãy hoàn tất xem giá combo trước khi lưu\.'/);
+  assert.match(form, /\(unresolvedPriceLines\.length \|\| comboStale \|\| comboPending \|\| comboAddPending\) \? 'Chưa đủ giá' : vnd\(estimate\.total\)/);
+  assert.match(form, /if \(comboPending \|\| comboAddPendingRef\.current \|\| comboStale\) return 'Hãy hoàn tất xem giá combo trước khi lưu\.'/);
   assert.doesNotMatch(form, /priceRecoveryBanner|Tính lại các dòng lỗi|Tổng tiền chỉ hiện sau khi đủ giá hợp lệ/);
   assert.match(form, /className=\{styles\.linePriceFeedback\}/);
   assert.match(form, /!priceReady && !line\.resolvingPrice/);

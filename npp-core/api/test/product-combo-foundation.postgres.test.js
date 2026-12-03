@@ -16,7 +16,7 @@ import { ensureSystemSalesChannel } from '../src/db/repositories/system-sales-ch
 import * as orders from '../src/services/sales-order.js';
 import { normalizeSalesOrderEntryPayload, getSalesOrderEntrySettings } from '../src/services/sales-order-entry.js';
 import * as pricing from '../src/services/pricing.js';
-import { executeInventoryPost } from '../src/services/inventory-ledger.js';
+import { executeInventoryPost, postInventoryMovement } from '../src/services/inventory-ledger.js';
 import { upsertInventoryTrackingPolicy } from '../src/services/inventory-lots.js';
 import { issueDirectSalesOrderStock } from '../src/services/sales-direct-stock-issue.js';
 import { completeDirectSalesOrder, settleDirectSalesOrder } from '../src/services/sales-manual-completion.js';
@@ -1373,9 +1373,31 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
     // draft retains its two groups and expired allocation without repricing.
     const lotBFlag=process.env.NPP_COMBO_LOT_B_PREVIEW;
     const lotCFlag=process.env.NPP_COMBO_LOT_C_PREVIEW;
+    const companyFlag=process.env.NPP_COMPANY_COMBO_SALES_ENABLED;
     try {
-      process.env.NPP_COMBO_LOT_B_PREVIEW='true';
-      process.env.NPP_COMBO_LOT_C_PREVIEW='true';
+      // Exercise the actual Company release gate, not the earlier isolated
+      // Lot B/C preview flags. Retail still has its own independent test gate.
+      process.env.NPP_COMPANY_COMBO_SALES_ENABLED='true';
+      process.env.NPP_COMBO_LOT_B_PREVIEW='false';
+      process.env.NPP_COMBO_LOT_C_PREVIEW='false';
+      const searchPayload={search:'COMBO1',warehouseId:f.warehouseId,channelId:f.channel,customerId:f.customer};
+      const searchAt=receivedAt=>service.searchCompanyComboSales(pool,{requestContext:{...draftCtx,receivedAt},payload:searchPayload});
+      const saleSearch=await searchAt(START);
+      assert.equal(saleSearch.ok,true,JSON.stringify(saleSearch));
+      const saleRow=saleSearch.combos.find(row=>row.comboId===ids[0]);
+      assert.equal(saleRow?.priceMinor,'4190000');
+      assert.equal(saleRow?.selectable,true);
+      assert.equal(saleRow?.availableBundles,'1');
+      for(const time of [BEFORE,END]){
+        const result=await searchAt(time);
+        assert.equal(result.ok,true,JSON.stringify(result));
+        const row=result.combos.find(item=>item.comboId===ids[0]);
+        assert.equal(row?.selectable,false);
+        assert.equal(row?.priceMinor,null);
+        assert.equal(row?.code,'BASE_PRICE_NOT_FOUND');
+      }
+      const denied=await service.searchCompanyComboSales(pool,{requestContext:{...draftCtx,scopes:{...draftCtx.scopes,warehouseIds:[]}},payload:searchPayload});
+      assert.equal(denied.code,'WAREHOUSE_SCOPE_DENIED');
       const expiredContext={...draftCtx,receivedAt:END};
       const read=await orders.getSalesOrder(pool,{requestContext:expiredContext,id:lotCOrderId});
       const saved=read.salesOrder.versions.find(row=>row.status==='draft');
@@ -1422,6 +1444,45 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal(refreshed.ok,true,JSON.stringify(refreshed));
       assert.equal(refreshed.salesOrder.fulfillmentStatus,confirmed.salesOrder.fulfillmentStatus);
       assert.equal(refreshed.salesOrder.fulfillment,null);
+      // Exercise the actual inbound projector and replenishment queue. Each
+      // transaction rolls back its extra stock so later lifecycle assertions
+      // continue to use the original 120 milk / 10 tea fixture.
+      const comboLineIds=new Set(saved.comboGroups.flatMap(group=>group.components.map(component=>component.lineId)));
+      const comboMilkHeld=async client=>Number((await client.query(
+        "SELECT COALESCE(sum(reserved_base_quantity),0) AS held FROM sales.sales_order_fulfillment_demands WHERE installation_id=$1 AND sales_order_id=$2 AND state='ACTIVE' AND base_variant_id=$3 AND sales_order_line_id=ANY($4::uuid[])",
+        [installationId,lotCOrderId,f.base,[...comboLineIds]])).rows[0].held);
+      const expectedComboMilk=sum(milk.filter(row=>comboLineIds.has(row.sales_order_line_id)),'ordered_base_quantity');
+      assert.ok(expectedComboMilk>sum(milk.filter(row=>comboLineIds.has(row.sales_order_line_id)),'reserved_base_quantity'));
+      for(const tracked of [false,true]){
+        const client=await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const before=await comboMilkHeld(client);
+          let ineligibleLocation=f.locationId;
+          if(tracked){
+            const policy=await upsertInventoryTrackingPolicy(client,{requestContext:ctx,payload:{
+              baseVariantId:f.base,lotTrackingMode:'REQUIRED',expiryTrackingMode:'REQUIRED',locationRequired:true,expectedVersion:1,
+            }});
+            assert.equal(policy.ok,true,JSON.stringify(policy));
+          }else{
+            ineligibleLocation=randomUUID();
+            await client.query("INSERT INTO shared.warehouse_locations (id,installation_id,warehouse_id,code,name,location_type,is_active,created_by,updated_by) VALUES ($1,$2,$3,'QUARANTINE-REPLENISH','Kệ cách ly','quarantine',true,$4,$4)",[ineligibleLocation,installationId,f.warehouseId,ACTOR]);
+          }
+          const inbound=async(locationId,lot)=>postInventoryMovement(client,{requestContext:ctx,idempotencyKey:'combo-replenish-'+randomUUID(),payload:{
+            movementType:'OPENING_BALANCE',sourceDomain:'INVENTORY',sourceDocumentType:'OPENING_BALANCE_IMPORT',sourceDocumentId:'combo-replenish-'+randomUUID(),documentDate:'2026-12-04',
+            lines:[{warehouseId:f.warehouseId,locationId,sourceVariantId:f.base,sourceQuantity:'300',direction:'IN',...lot}],
+          }});
+          const rejectedStock=await inbound(ineligibleLocation,tracked?{lotCode:'EXPIRED-REPLENISH',expiryDate:'2000-01-01'}:{});
+          assert.equal(rejectedStock.ok,true,JSON.stringify(rejectedStock));
+          assert.equal(await comboMilkHeld(client),before,'ineligible inbound must not promote combo holds');
+          const acceptedStock=await inbound(f.locationId,tracked?{lotCode:'VALID-REPLENISH',expiryDate:'2099-01-01'}:{});
+          assert.equal(acceptedStock.ok,true,JSON.stringify(acceptedStock));
+          assert.equal(await comboMilkHeld(client),expectedComboMilk,'eligible inbound promotes every waiting combo component without double-counting sibling holds');
+        }finally{
+          await client.query('ROLLBACK');
+          client.release();
+        }
+      }
       const cancel=await transact(client=>orders.cancelSalesOrder(client,{
         requestContext:expiredContext,id:lotCOrderId,idempotencyKey:'lot-c-cancel-'+randomUUID(),payload:{reason:'Kiểm thử hoàn trả giữ hàng'},
       }));
@@ -1489,10 +1550,13 @@ test('combo foundation: real migrations, authenticated CRUD, price scopes and ex
       assert.equal((await quote(f.warehouseId)).preview.availableBundles,'1');
       await verifyComboDirectLifecycle({pool,config,f,draftCtx,transact,comboId:id,fullPayload});
       await verifyComboTripLifecycle({pool,config,server,f,draftCtx,transact,fullPayload});
+      process.env.NPP_COMBO_LOT_B_PREVIEW='true';
+      process.env.NPP_COMBO_LOT_C_PREVIEW='true';
       await verifyRetailComboCheckout({pool,config,f,draftCtx,transact,comboId:id,fullPayload});
     } finally {
       if(lotBFlag===undefined)delete process.env.NPP_COMBO_LOT_B_PREVIEW; else process.env.NPP_COMBO_LOT_B_PREVIEW=lotBFlag;
       if(lotCFlag===undefined)delete process.env.NPP_COMBO_LOT_C_PREVIEW; else process.env.NPP_COMBO_LOT_C_PREVIEW=lotCFlag;
+      if(companyFlag===undefined)delete process.env.NPP_COMPANY_COMBO_SALES_ENABLED; else process.env.NPP_COMPANY_COMBO_SALES_ENABLED=companyFlag;
       await pool.query('UPDATE shared.sales_order_settings SET allow_backorder=true WHERE installation_id=$1',[installationId]);
     }
 
