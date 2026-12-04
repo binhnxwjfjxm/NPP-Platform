@@ -106,9 +106,7 @@ export default function SalesOrderDetail(props: Props) {
     minWidth: '1030px',
   } as const;
 
-  const orderId = order.id;
-
-  function renderStockRow(line: SalesOrderLine, rowIndex: number, component = false) {
+  const renderStockRow = (line: SalesOrderLine, rowIndex: number, component = false) => {
     const stock = stockBySalesOrderLineId.get(line.id);
     return (
       <div className={styles.lineRow} style={lineGrid} key={line.id}>
@@ -122,7 +120,7 @@ export default function SalesOrderDetail(props: Props) {
             <StockHoldBreakdown
               warehouseId={stock.warehouseId}
               baseVariantId={stock.baseVariantId}
-              excludeSalesOrderId={orderId}
+              excludeSalesOrderId={order.id}
               displayedHeldQuantity={stock.warehouseHeldByOthersBaseQuantity}
               baseUnitCode={stock.baseUnitCode}
               baseUnitName={stock.baseUnitName}
@@ -135,7 +133,7 @@ export default function SalesOrderDetail(props: Props) {
         <span>{!component && salesDisplay ? formatMoney(line.lineTotal) + ' ₫' : ''}</span>
       </div>
     );
-  }
+  };
 
   return (
     <section className={styles.detailPanel}>
