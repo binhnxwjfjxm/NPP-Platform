@@ -90,7 +90,9 @@ test('sales order wrapper keeps the error callback stable so gateway errors cann
 test('sales order preview makes product name primary and removes SKU text from the commercial line preview', async () => {
   const detail = await read('app/sales/sales-orders/SalesOrderDetail.tsx');
   assert.match(detail, /<span>Sản phẩm<\/span>/);
-  assert.match(detail, /<span><b>\{line\.itemName\}<\/b>\{comboByLine\.has\(line\.id\) && <small>Combo \{comboByLine\.get\(line\.id\)!\.index \+ 1\} · \{comboByLine\.get\(line\.id\)!\.group\.sku\}<\/small>\}<\/span>/);
+  assert.match(detail, /<b>\{line\.itemName\}<\/b>/);
+  assert.match(detail, /<b>\{row\.group\.name\}<\/b><small>Combo \{row\.group\.sku\}<\/small>/);
+  assert.match(detail, /!component && salesDisplay \? formatMoney\(line\.unitPrice\)/);
   assert.doesNotMatch(detail, /<span><b>\{line\.sku\}<\/b><small>\{line\.itemName\}<\/small><\/span>/);
 });
 

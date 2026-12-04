@@ -1,6 +1,8 @@
 'use client';
 
-import type { SalesOrder, SalesOrderFulfillmentLine } from '../../../lib/sales-order-types';
+import { Fragment } from 'react';
+import { projectSalesDisplay } from '../../../lib/sales-order-display.mjs';
+import type { SalesOrder, SalesOrderLine, SalesOrderFulfillmentLine } from '../../../lib/sales-order-types';
 import { StockHoldBreakdown } from '../../components/stock-hold-breakdown';
 import { BusinessSequenceNumber } from '../../components/business-table-sequence';
 import ManualSalesOrderSettlement from './ManualSalesOrderSettlement';
@@ -20,6 +22,7 @@ import {
   settlementLabels,
 } from './sales-order-ui';
 import styles from './sales-orders.module.css';
+import comboStyles from './sales-order-combo.module.css';
 
 type Props = {
   order: SalesOrder | null;
@@ -84,8 +87,8 @@ export default function SalesOrderDetail(props: Props) {
   const current = activeVersion(order);
   const comboGroups = current?.comboGroups ?? [];
   const hasCombo = comboGroups.length > 0 || Boolean(current?.comboSnapshotInvalid);
-  const comboActionsAllowed=!current?.comboSnapshotInvalid && (!hasCombo || props.comboSalesEnabled===true);
-  const comboByLine = new Map(comboGroups.flatMap((group, index) => group.components.map(component => [component.lineId, { group, index }] as const)));
+  const salesDisplay = current ? projectSalesDisplay(current) : null;
+  const comboActionsAllowed=Boolean(salesDisplay) && !current?.comboSnapshotInvalid && (!hasCombo || props.comboSalesEnabled===true);
   const amendment = pendingVersion(order);
   const fulfillment = order.fulfillment;
   const stockBySalesOrderLineId = new Map(
@@ -102,6 +105,37 @@ export default function SalesOrderDetail(props: Props) {
     gridTemplateColumns: '48px minmax(180px,1.45fr) minmax(84px,.55fr) repeat(3,minmax(116px,.72fr)) minmax(100px,.7fr) minmax(110px,.75fr)',
     minWidth: '1030px',
   } as const;
+
+  const orderId = order.id;
+
+  function renderStockRow(line: SalesOrderLine, rowIndex: number, component = false) {
+    const stock = stockBySalesOrderLineId.get(line.id);
+    return (
+      <div className={styles.lineRow} style={lineGrid} key={line.id}>
+        {component ? <span /> : <BusinessSequenceNumber rowIndex={rowIndex} className={styles.lineSequence} />}
+        <span className={component ? comboStyles.detailComponent : undefined}><b>{line.itemName}</b>{component && <small>{line.sku}</small>}</span>
+        <span>{formatQuantity(line.quantity)} {line.unitName || line.unitCode}</span>
+        <span>{stockValue(stock, stock?.warehouseOnHandBaseQuantity)}</span>
+        <span>
+          {stockValue(stock, stock?.warehouseHeldByOthersBaseQuantity)}
+          {stock?.warehouseId && stock?.baseVariantId ? (
+            <StockHoldBreakdown
+              warehouseId={stock.warehouseId}
+              baseVariantId={stock.baseVariantId}
+              excludeSalesOrderId={orderId}
+              displayedHeldQuantity={stock.warehouseHeldByOthersBaseQuantity}
+              baseUnitCode={stock.baseUnitCode}
+              baseUnitName={stock.baseUnitName}
+              title="Xem các đơn khác đang giữ hàng"
+            />
+          ) : null}
+        </span>
+        <span>{stockValue(stock, stock?.warehouseAvailableBaseQuantity)}</span>
+        <span>{!component && salesDisplay ? formatMoney(line.unitPrice) + ' ₫' : ''}</span>
+        <span>{!component && salesDisplay ? formatMoney(line.lineTotal) + ' ₫' : ''}</span>
+      </div>
+    );
+  }
 
   return (
     <section className={styles.detailPanel}>
@@ -209,44 +243,29 @@ export default function SalesOrderDetail(props: Props) {
             <strong>{formatMoney(current.total)} ₫</strong>
           </div>
           <div className={styles.moneyGrid}>
-            <span>Tạm tính <b>{formatMoney(current.subtotal)} ₫</b></span>
-            <span>Chiết khấu <b>{formatMoney(current.discountTotal)} ₫</b></span>
+            <span>Tạm tính <b>{formatMoney(salesDisplay?.subtotal ?? current.subtotal)} ₫</b></span>
+            <span>Chiết khấu <b>{formatMoney(salesDisplay?.discount ?? current.discountTotal)} ₫</b></span>
             <span>Thuế <b>{formatMoney(current.taxTotal)} ₫</b></span>
           </div>
-          {hasCombo && <p role="status">{current.comboSnapshotInvalid ? 'Cần kiểm tra dữ liệu nhóm đã lưu.' : order.status==='draft' ? 'Đơn đang nháp, chưa giữ hàng. Các dòng thành phần giữ nguyên giá đã lưu.' : 'Các dòng hàng thành phần được xử lý kho và công nợ theo giá đã lưu.'}</p>}
-          {comboGroups.map((group, index) => <p key={group.groupId}><strong>Combo {index + 1} · {group.sku} — {group.name} × {group.bundleCount} bộ</strong> · {formatMoney(group.components.reduce((sum, row) => sum + Number(row.lineTotal), 0))} ₫</p>)}
+          {!salesDisplay && <p role="alert">Cần kiểm tra dữ liệu nhóm đã lưu. Chưa thể hiển thị giá theo combo.</p>}
           <div className={styles.linesTable} data-testid="sales-order-stock-observation">
             <div className={styles.lineHeader} style={lineGrid}>
               <span>STT</span><span>Sản phẩm</span><span>SL</span><span>Tồn thực tế</span><span>Đơn khác đang giữ</span><span>Khả dụng cho đơn này</span><span>Đơn giá</span><span>Thành tiền</span>
             </div>
-            {(current.lines ?? []).map((line, rowIndex) => {
-              const stock = stockBySalesOrderLineId.get(line.id);
-              return (
-                <div className={styles.lineRow} style={lineGrid} key={line.id}>
-                  <BusinessSequenceNumber rowIndex={rowIndex} className={styles.lineSequence} />
-                  <span><b>{line.itemName}</b>{comboByLine.has(line.id) && <small>Combo {comboByLine.get(line.id)!.index + 1} · {comboByLine.get(line.id)!.group.sku}</small>}</span>
-                  <span>{formatQuantity(line.quantity)} {line.unitName || line.unitCode}</span>
-                  <span>{stockValue(stock, stock?.warehouseOnHandBaseQuantity)}</span>
-                  <span>
-                    {stockValue(stock, stock?.warehouseHeldByOthersBaseQuantity)}
-                    {stock?.warehouseId && stock?.baseVariantId ? (
-                      <StockHoldBreakdown
-                        warehouseId={stock.warehouseId}
-                        baseVariantId={stock.baseVariantId}
-                        excludeSalesOrderId={order.id}
-                        displayedHeldQuantity={stock.warehouseHeldByOthersBaseQuantity}
-                        baseUnitCode={stock.baseUnitCode}
-                        baseUnitName={stock.baseUnitName}
-                        title="Xem các đơn khác đang giữ hàng"
-                      />
-                    ) : null}
-                  </span>
-                  <span>{stockValue(stock, stock?.warehouseAvailableBaseQuantity)}</span>
-                  <span>{formatMoney(line.unitPrice)} ₫</span>
-                  <span>{formatMoney(line.lineTotal)} ₫</span>
-                </div>
-              );
-            })}
+            {salesDisplay ? salesDisplay.rows.map((row, rowIndex) => row.kind === 'SKU'
+              ? renderStockRow(row.line, rowIndex)
+              : <Fragment key={row.group.groupId}>
+                  <div className={styles.lineRow + ' ' + comboStyles.detailGroup} style={lineGrid} data-testid="sales-order-detail-combo">
+                    <BusinessSequenceNumber rowIndex={rowIndex} className={styles.lineSequence} />
+                    <span><b>{row.group.name}</b><small>Combo {row.group.sku}</small></span>
+                    <span>{formatQuantity(row.group.bundleCount)} {row.group.unitName || 'Bộ'}</span>
+                    <span /><span /><span />
+                    <span>{formatMoney(row.group.price.finalUnitPriceMinor)} ₫</span>
+                    <span>{formatMoney(row.total)} ₫</span>
+                  </div>
+                  {row.lines.map(line => renderStockRow(line, rowIndex, true))}
+                </Fragment>)
+              : (current.lines ?? []).map((line, rowIndex) => renderStockRow(line, rowIndex))}
           </div>
         </article>
       )}

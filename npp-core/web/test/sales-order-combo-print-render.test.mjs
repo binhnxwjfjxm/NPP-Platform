@@ -5,6 +5,7 @@ import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
+import * as display from '../lib/sales-order-display.mjs';
 
 const require = createRequire(import.meta.url);
 const source = readFileSync(new URL('../app/sales/sales-orders/SalesOrderPrintSheet.tsx', import.meta.url), 'utf8');
@@ -24,6 +25,7 @@ function capturePrint(order, version) {
   }
   function load(name) {
     if (name === '../../components/business-document-print') return capture;
+    if (name === '../../../lib/sales-order-display.mjs') return display;
     if (name === './sales-order-ui') return {
       collectionLabels: {}, deliveryMethodLabel: () => 'Giao tại quầy',
       formatMoney: value => String(value),
@@ -69,7 +71,7 @@ test('combo draft retains physical rows and exact saved totals, bypasses warehou
   const loose = { ...line, id: 'loose-1', lineNumber: 2 };
   const print = capturePrint({ ...plain, number: null, status: 'draft' }, {
     ...version, subtotal: '10000', total: '10000', lines: [line, loose],
-    comboGroups: [{ groupId: 'combo-group-1', sku: 'COMBO1', bundleCount: '1', components: [{ lineId: line.id }] }],
+    comboGroups: [{ groupId: 'combo-group-1', sku: 'COMBO1', name: 'Combo mẫu', unitName: 'Bộ', bundleCount: '1', price: { finalUnitPriceMinor: '5000' }, components: [{ lineId: line.id, roundingDiscountMinor: '0' }] }],
   });
   assert.equal(print.documentType, undefined);
   assert.equal(print.title, 'BẢN NHÁP ĐƠN HÀNG — CHƯA XÁC NHẬN');
@@ -77,8 +79,14 @@ test('combo draft retains physical rows and exact saved totals, bypasses warehou
   assert.deepEqual(print.signatures, ['Người lập']);
   assert.match(renderToStaticMarkup(print.note), /Chưa xác nhận — không dùng để xuất kho/);
   assert.match(renderToStaticMarkup(print.note), /Ghi chú giữ nguyên/);
-  assert.deepEqual(print.rows.map(row => row.id), ['line-1','loose-1']);
-  assert.match(renderToStaticMarkup(print.rows[0].cells.itemName), /Combo 1 · COMBO1 × 1 bộ/);
-  assert.doesNotMatch(renderToStaticMarkup(print.rows[1].cells.itemName), /Combo/);
+  assert.deepEqual(print.rows.map(row => row.id), ['combo-combo-group-1','line-1','loose-1']);
+  assert.match(renderToStaticMarkup(print.rows[0].cells.itemName), /Combo mẫu/);
+  assert.equal(print.rows[0].cells.sku, 'COMBO1');
+  assert.equal(print.rows[0].cells.unitPrice, '5000');
+  assert.equal(renderToStaticMarkup(print.rows[0].cells.total), '<strong>5000</strong>');
+  assert.equal(print.rows[1].cells.quantity, '5');
+  assert.equal(print.rows[1].cells.sku, 'MILK-CT');
+  for (const column of ['unitPrice', 'discount', 'tax', 'total']) assert.equal(print.rows[1].cells[column], '');
+  assert.equal(print.rows[2].cells.unitPrice, '1000');
   assert.equal(print.totals.find(row => row.key === 'total_total').value, '10000 ₫');
 });

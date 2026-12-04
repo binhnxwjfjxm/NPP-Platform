@@ -525,7 +525,9 @@ test('lưu, mở lại, sửa và in ba combo thực cùng SKU bán lẻ', async
   await dialog.getByRole('button',{name:'Khách vãng lai',exact:true}).click();
   await dialog.getByTestId('sales-channel-select').selectOption(channel.id);
   await dialog.getByLabel('Kho xuất *').selectOption(warehouse.id);
-  const editor=dialog.getByTestId('sales-order-combo-editor');
+  await expect(dialog.getByText('Combo trong đơn',{exact:true})).toHaveCount(0);
+  const editor=dialog.getByRole('region',{name:'Hàng hóa trong đơn'}).getByTestId('sales-order-combo-editor');
+  await expect(editor).toHaveCount(0);
   const groups=editor.getByTestId('sales-order-combo-group');
   for(let i=0;i<combos.length;i++){
     await dialog.getByPlaceholder('Tên sản phẩm, mã hàng, SKU hoặc barcode').fill(combos[i].sku);
@@ -545,6 +547,9 @@ test('lưu, mở lại, sửa và in ba combo thực cùng SKU bán lẻ', async
     expect(String(quote.price.finalUnitPriceMinor)).toBe(values[i]);
     await expect(groups).toHaveCount(i+1);
     await expect(groups.nth(i)).toContainText(combos[i].sku);
+    await expect(groups.nth(i).getByTestId('sales-combo-component')).toContainText(sku);
+    await expect(groups.nth(i).getByTestId('sales-combo-component')).not.toContainText('₫');
+    await expect(dialog.getByText('Chưa có hàng hóa. Dùng ô tìm nhanh phía trên để thêm hàng.')).toHaveCount(0);
     if(i===1){
       await groups.nth(i).getByLabel('Số bộ combo 2',{exact:true}).fill('2');
       await groups.nth(i).getByRole('button',{name:'Xem lại giá',exact:true}).click();
