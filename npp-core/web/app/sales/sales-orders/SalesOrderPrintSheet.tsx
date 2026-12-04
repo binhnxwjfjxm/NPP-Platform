@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import type { SalesOrder, SalesOrderVersion } from '../../../lib/sales-order-types';
-import BusinessDocumentPrint from '../../components/business-document-print';
+import BusinessDocumentPrint, { type BusinessDocumentRow } from '../../components/business-document-print';
+import { projectSalesDisplay } from '../../../lib/sales-order-display.mjs';
 import { collectionLabels, deliveryMethodLabel, formatMoney, formatQuantity } from './sales-order-ui';
 
 function textValue(value: unknown): string {
@@ -82,9 +83,9 @@ export default function SalesOrderPrintSheet({
     : textValue(version.customerAddress?.phone);
   const lines = version.lines ?? [];
   const comboDraftPrint = order.status === 'draft' && Boolean(version.comboGroups?.length);
-  const comboByLine = new Map((version.comboGroups ?? []).flatMap((group, index) => group.components.map(component => [component.lineId, 'Combo ' + (index + 1) + ' · ' + group.sku + ' × ' + group.bundleCount + ' bộ'] as const)));
-  const showDiscount = !isZeroAmount(version.discountTotal)
-    || lines.some((line) => !isZeroAmount(line.discountAmount));
+  const salesDisplay = projectSalesDisplay(version);
+  const showDiscount = !isZeroAmount(salesDisplay?.discount ?? version.discountTotal)
+    || (!version.comboGroups?.length && lines.some((line) => !isZeroAmount(line.discountAmount)));
   const showTax = !isZeroAmount(version.taxTotal)
     || lines.some((line) => !isZeroAmount(line.taxAmount));
   const printKey = `sales-order:last-print:${order.id}`;
@@ -108,6 +109,8 @@ export default function SalesOrderPrintSheet({
       // Việc lưu dấu lần in chỉ phục vụ nhắc người dùng, không ảnh hưởng nghiệp vụ.
     }
   }
+
+  if (!salesDisplay) return <p role="alert">Không thể in đơn: dữ liệu nhóm combo chưa đầy đủ.</p>;
 
   // Draft combo print must not inherit a configured warehouse-slip title
   // or hidden warning/total fields from the operational print template.
@@ -152,23 +155,52 @@ export default function SalesOrderPrintSheet({
           ...(showTax ? [{ key: 'tax', fieldKey: 'line_tax', label: 'Thuế', align: 'right' as const, wrap: 'nowrap' as const }] : []),
           { key: 'total', fieldKey: 'line_total', label: 'Thành tiền', align: 'right', wrap: 'nowrap' },
         ]}
-        rows={lines.map((line) => ({
-          id: line.id,
-          cells: {
-            no: line.lineNumber,
-            itemName: <><strong>{line.itemName}</strong>{comboByLine.has(line.id) && <div>{comboByLine.get(line.id)}</div>}</>,
-            sku: line.sku,
-            quantity: formatQuantity(line.quantity),
-            unit: line.unitName || line.unitCode,
-            unitPrice: formatMoney(line.unitPrice),
-            discount: formatMoney(line.discountAmount),
-            tax: formatMoney(line.taxAmount),
-            total: <strong>{formatMoney(line.lineTotal)}</strong>,
-          },
-        }))}
+        rows={salesDisplay.rows.flatMap<BusinessDocumentRow>((row, index) => {
+          if (row.kind === 'SKU') {
+            const line = row.line;
+            return [{
+              id: line.id,
+              cells: {
+                no: version.comboGroups?.length ? index + 1 : line.lineNumber,
+                itemName: <strong>{line.itemName}</strong>,
+                sku: line.sku,
+                quantity: formatQuantity(line.quantity),
+                unit: line.unitName || line.unitCode,
+                unitPrice: formatMoney(line.unitPrice),
+                discount: formatMoney(line.discountAmount),
+                tax: formatMoney(line.taxAmount),
+                total: <strong>{formatMoney(line.lineTotal)}</strong>,
+              },
+            }];
+          }
+          return [{
+            id: 'combo-' + row.group.groupId,
+            cells: {
+              no: index + 1,
+              itemName: <strong>{row.group.name}</strong>,
+              sku: row.group.sku,
+              quantity: formatQuantity(row.group.bundleCount),
+              unit: row.group.unitName || 'Bộ',
+              unitPrice: formatMoney(row.group.price.finalUnitPriceMinor),
+              discount: formatMoney(row.discount),
+              tax: formatMoney(row.tax),
+              total: <strong>{formatMoney(row.total)}</strong>,
+            },
+          }, ...row.lines.map(line => ({
+            id: line.id,
+            cells: {
+              no: '',
+              itemName: <span>↳ {line.itemName}</span>,
+              sku: line.sku,
+              quantity: formatQuantity(line.quantity),
+              unit: line.unitName || line.unitCode,
+              unitPrice: '', discount: '', tax: '', total: '',
+            },
+          }))];
+        })}
         totals={[
-          { key: 'total_subtotal', label: 'Tạm tính', value: `${formatMoney(version.subtotal)} ₫` },
-          ...(showDiscount ? [{ key: 'total_discount', label: 'Chiết khấu', value: `${formatMoney(version.discountTotal)} ₫` }] : []),
+          { key: 'total_subtotal', label: 'Tạm tính', value: `${formatMoney(salesDisplay.subtotal)} ₫` },
+          ...(showDiscount ? [{ key: 'total_discount', label: 'Chiết khấu', value: `${formatMoney(salesDisplay.discount)} ₫` }] : []),
           ...(showTax ? [{ key: 'total_tax', label: 'Thuế', value: `${formatMoney(version.taxTotal)} ₫` }] : []),
           { key: 'total_total', label: 'TỔNG CỘNG', value: `${formatMoney(version.total)} ₫`, emphasis: true },
         ]}

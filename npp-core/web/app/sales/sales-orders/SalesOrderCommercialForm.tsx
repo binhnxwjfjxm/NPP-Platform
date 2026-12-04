@@ -708,6 +708,8 @@ export default function SalesOrderCommercialForm(props: Props) {
     const canonicalDetails = canonicalLines.map((line, index) =>
       estimateLine(line, effectiveDiscounts[index] ?? 0n));
     const groupTotals: Record<string, string> = {};
+    const groupDiscounts: Record<string, string> = {};
+    let comboRounding = 0n;
     const comboDetails = comboRows.map(({ group, component }, index) => {
       const basis = BigInt(component.allocatedBasisMinor);
       const rounding = BigInt(component.roundingDiscountMinor);
@@ -717,6 +719,8 @@ export default function SalesOrderCommercialForm(props: Props) {
       const tax = rate === 0n ? 0n : halfUp(net * rate, component.taxMode === 'INCLUSIVE' ? HUNDRED + rate : HUNDRED);
       const total = component.taxMode === 'INCLUSIVE' ? net : net + tax;
       groupTotals[group.key] = (BigInt(groupTotals[group.key] ?? '0') + total).toString();
+      groupDiscounts[group.key] = (BigInt(groupDiscounts[group.key] ?? '0') + additional).toString();
+      comboRounding += rounding;
       return { gross: basis + rounding, discount: additional + rounding, tax, total };
     });
     const allDetails = [...canonicalDetails, ...comboDetails];
@@ -727,6 +731,8 @@ export default function SalesOrderCommercialForm(props: Props) {
       tax: allDetails.reduce((sum, value) => sum + value.tax, 0n),
       total: allDetails.reduce((sum, value) => sum + value.total, 0n),
       groupTotals,
+      groupDiscounts,
+      comboRounding,
       lineDiscountTotal,
       documentDiscountTotal,
       mixedScope,
@@ -1905,10 +1911,10 @@ export default function SalesOrderCommercialForm(props: Props) {
             <p className={styles.keyboardHint}>Gõ để tìm, ↑↓ để chọn, Enter để thêm. Giá được tính theo kênh bán, khách hàng, mã hàng, số lượng và thời điểm.</p>
           </section>
 
-          {comboEnabled && <SalesOrderComboEditor groups={comboDrafts} context={comboContext} disabled={busy || comboAddPending} salesEnabled={props.comboSalesEnabled} groupTotals={estimate.groupTotals}
-            onChange={groups => { setComboDrafts(groups); markDirty(); }} onPending={setComboPending} />}
           <section className={styles.orderLines} aria-label="Hàng hóa trong đơn">
             <header className={styles.lineTableHeader}><span>STT</span><span>Hàng hóa</span><span>ĐVT</span><span>SL</span><span>Đơn giá</span><span>CK</span><span>Thành tiền</span><span /></header>
+            {comboEnabled && comboDrafts.length > 0 && <SalesOrderComboEditor groups={comboDrafts} context={comboContext} disabled={busy || comboAddPending} ordinaryLineCount={lines.length} groupTotals={estimate.groupTotals} groupDiscounts={estimate.groupDiscounts}
+              onChange={groups => { setComboDrafts(groups); markDirty(); }} onPending={setComboPending} />}
             {lines.map((line, index) => {
               const choiceState = line.productId ? lineVariantChoices[line.productId] : undefined;
               const variantOptions = choiceState?.options ?? [];
@@ -2133,7 +2139,7 @@ export default function SalesOrderCommercialForm(props: Props) {
               </article>
               );
             })}
-            {lines.length === 0 && <p className={styles.empty}>Chưa có hàng hóa. Dùng ô tìm nhanh phía trên để thêm hàng.</p>}
+            {lines.length === 0 && comboDrafts.length === 0 && <p className={styles.empty}>Chưa có hàng hóa. Dùng ô tìm nhanh phía trên để thêm hàng.</p>}
           </section>
           <div data-testid="sales-order-scroll-sentinel" className={styles.scrollSentinel}>Cuối danh sách hàng hóa</div>
         </div>
@@ -2152,8 +2158,8 @@ export default function SalesOrderCommercialForm(props: Props) {
             )}
           </section>
           <section className={styles.taxSummary} aria-label="Tổng kết thuế và thanh toán">
-            <div><span>Tiền hàng theo giá cuối</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending || comboAddPending) ? '—' : vnd(estimate.gross)}</strong></div>
-            <div><span>Chiết khấu</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending || comboAddPending) ? '—' : `- ${vnd(estimate.discount)}`}</strong></div>
+            <div><span>Tiền hàng theo giá cuối</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending || comboAddPending) ? '—' : vnd(estimate.gross - estimate.comboRounding)}</strong></div>
+            <div><span>Chiết khấu</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending || comboAddPending) ? '—' : `- ${vnd(estimate.discount - estimate.comboRounding)}`}</strong></div>
             <div><span>Thuế sau phân bổ</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending || comboAddPending) ? '—' : vnd(estimate.tax)}</strong></div>
             <div className={styles.grandTotal}><span>Tổng thanh toán dự kiến</span><strong>{(unresolvedPriceLines.length || comboStale || comboPending || comboAddPending) ? 'Chưa đủ giá' : vnd(estimate.total)}</strong></div>
           </section>

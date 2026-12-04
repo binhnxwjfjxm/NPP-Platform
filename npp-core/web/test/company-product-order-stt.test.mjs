@@ -70,5 +70,5 @@ test('Đơn bán giữ hàng mới trên cùng nhưng lưu và in theo thứ t�
   assert.match(form, /const canonicalLines = \[\.\.\.lines\]\.reverse\(\)/);
   assert.match(form, /details: \[\.\.\.canonicalDetails\]\.reverse\(\)/);
   assert.match(form, /current\.slice\(0, sourceIndex\), split, \.\.\.current\.slice\(sourceIndex\)/);
-  assert.match(print, /no: line\.lineNumber/);
+  assert.match(print, /no: version\.comboGroups\?\.length \? index \+ 1 : line\.lineNumber/);
 });

@@ -14,7 +14,9 @@ test('Issue #791 Lô E keeps product, SKU, quantity and unit independent on Sale
   assert.match(salesPrint, /key: 'sku', fieldKey: 'line_sku', label: 'SKU'/);
   assert.match(salesPrint, /key: 'quantity'.*fieldKey: 'line_quantity'.*label: 'SL'/);
   assert.match(salesPrint, /key: 'unit'.*fieldKey: 'line_unit'.*label: 'ĐVT'/);
-  assert.match(salesPrint, /itemName: <><strong>\{line\.itemName\}<\/strong>\{comboByLine\.has\(line\.id\) && <div>\{comboByLine\.get\(line\.id\)\}<\/div>\}<\/>/);
+  assert.match(salesPrint, /itemName: <strong>\{line\.itemName\}<\/strong>/);
+  assert.match(salesPrint, /itemName: <strong>\{row\.group\.name\}<\/strong>/);
+  assert.match(salesPrint, /unitPrice: '', discount: '', tax: '', total: ''/);
   assert.match(salesPrint, /sku: line\.sku/);
   assert.match(salesPrint, /quantity: formatQuantity\(line\.quantity\)/);
   assert.match(salesPrint, /unit: line\.unitName \|\| line\.unitCode/);
