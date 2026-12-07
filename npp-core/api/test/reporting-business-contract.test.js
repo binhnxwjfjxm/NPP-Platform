@@ -52,7 +52,7 @@ test('breakdown quản trị không nhân bản kênh/nhóm theo ĐVT và chỉ 
   ]);
 });
 
-test('contract Kinh doanh có đủ 6 chiều và nhân viên lấy từ đơn/người tạo', async () => {
+test('contract Kinh doanh có đủ 6 chiều và ghi nhận doanh số bất biến theo đơn', async () => {
   const source = await readApi('src/routes/reporting-sales.js');
   for (const key of ['customers', 'customerGroups', 'channels', 'products', 'productGroups', 'employees']) assert.match(source, new RegExp(`${key}:`));
   for (const field of ['previousRevenue', 'previousQuantity', 'changePercent', 'sharePercent', 'documentCount', 'customerCount', 'productCount']) assert.match(source, new RegExp(field));
@@ -68,7 +68,10 @@ test('contract Kinh doanh có đủ 6 chiều và nhân viên lấy từ đơn/n
   assert.match(source, /line\.ordered_quantity/);
   assert.match(source, /so\.source_employee_id/);
   assert.match(source, /shared\.users creator_user/);
-  assert.doesNotMatch(source, /responsible_employee_id/);
+  assert.match(source, /so\.sales_credit_employee_source/);
+  assert.match(source, /so\.sales_credit_employee_id/);
+  assert.doesNotMatch(source, /responsible_employee_id/); // never reattribute historical orders from current customer master
+  assert.match(source, /credit_employee\.id = ANY\(\$7::uuid\[\]\)/);
   assert.match(source, /SALES_REPORT_RECONCILIATION_FAILED/);
 });
 

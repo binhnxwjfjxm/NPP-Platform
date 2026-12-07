@@ -151,3 +151,12 @@ test('Route Công Ty và Admin vẫn nhận ID nhóm, không thêm DB hoặc mig
   assert.match(sales, /shared\.customer_groups/);
   assert.doesNotMatch(route + adminRoute + sales, /ALTER TABLE|CREATE TABLE|database\/migrations/);
 });
+
+test('employee filters normalize and deduplicate up to 50 UUIDs, reject malformed IDs', () => {
+  const a = '11111111-1111-4111-8111-111111111111';
+  const b = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  assert.deepEqual(normalizeSalesClassificationFilters({ employeeIds: a + ',' + b.toUpperCase() + ',' + a }).employeeIds, [a,b]);
+  assert.deepEqual(normalizeSalesClassificationFilters({}).employeeIds, []);
+  assert.equal(normalizeSalesClassificationFilters({ employeeIds: a + ',bad' }).code, 'INVALID_SALES_EMPLOYEES');
+  assert.equal(normalizeSalesClassificationFilters({ employeeIds: Array(51).fill(a).join(',') }).code, 'INVALID_SALES_EMPLOYEES');
+});

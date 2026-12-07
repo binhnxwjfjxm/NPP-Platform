@@ -125,3 +125,12 @@ test('Proxy export giữ session server-side và chỉ chấp nhận XLSX/CSV t�
   assert.match(route, /Cache-Control/);
   assert.doesNotMatch(gateway + route, /sales-profit/);
 });
+
+test('employee filter flows through both report and list/analysis export using the applied selection', () => {
+  const workspace = read('app/components/sales-reporting-workspace.tsx');
+  const dialog = read('app/components/sales-reporting-export-dialog.tsx');
+  assert.match(workspace, /query\.set\('employeeIds', filters\.employeeIds/);
+  assert.equal((dialog.match(/query\.set\('employeeIds', filters\.employeeIds/g) ?? []).length, 2);
+  assert.match(read('lib/reporting-dashboard-gateway.ts'), /employeeIds/);
+  assert.match(read('lib/sales-reporting-export-gateway.ts'), /employeeIds/);
+});

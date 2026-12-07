@@ -1,0 +1,110 @@
+name: Migration 172 transaction contract
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/vps-production-migration-172-manual.yml"
+      - ".github/workflows/migration-172-contract.yml"
+      - "npp-core/api/scripts/vps-production-migrate-sales-order-employee-credit-172.sh"
+      - "database/migrations/sales/172_sales_order_employee_credit.sql"
+      - "npp-core/api/scripts/verify-migration-171-company-runtime.mjs"
+      - "npp-core/api/test/migration-171-company-runtime.test.js"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/vps-production-migration-172-manual.yml"
+      - ".github/workflows/migration-172-contract.yml"
+      - "npp-core/api/scripts/vps-production-migrate-sales-order-employee-credit-172.sh"
+      - "database/migrations/sales/172_sales_order_employee_credit.sql"
+      - "npp-core/api/scripts/verify-migration-171-company-runtime.mjs"
+      - "npp-core/api/test/migration-171-company-runtime.test.js"
+
+permissions:
+  contents: read
+
+jobs:
+  transaction-contract:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test_npp_172
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test_npp_172
+      PGPASSWORD: postgres
+      NODE_ENV: test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 20
+      - name: Install workspaces
+        working-directory: npp-core
+        run: npm --prefix .. ci
+      - name: Test Company runtime database identity gate
+        run: node --test npp-core/api/test/migration-171-company-runtime.test.js
+      - name: Migrate disposable PostgreSQL through 171
+        run: |
+          set -euo pipefail
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'CREATE ROLE npp_company_runtime LOGIN; CREATE ROLE mcp_runtime;'
+          node --input-type=module <<'NODE'
+          import { Pool } from 'pg';
+          import { CORE_API_MIGRATIONS, runMigrations } from './npp-core/api/src/migrations/index.js';
+          const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+          try {
+            const migrations = CORE_API_MIGRATIONS.filter(m => m.id !== '172_sales_order_employee_credit');
+            await runMigrations(pool, migrations);
+          } finally { await pool.end(); }
+          NODE
+      - name: Run exact transaction and verify idempotence
+        run: |
+          set -euo pipefail
+          bash -n npp-core/api/scripts/vps-production-migrate-sales-order-employee-credit-172.sh
+          bash npp-core/api/scripts/vps-production-migrate-sales-order-employee-credit-172.sh --emit-transaction database/migrations/sales/172_sales_order_employee_credit.sql > /tmp/migration-172.sql
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-172.sql
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-172.sql
+          test "$(psql "$DATABASE_URL" -XAt -c "SELECT count(*) FROM shared.schema_migrations WHERE id='172_sales_order_employee_credit'")" = 1
+      - name: Missing runtime privilege must fail closed
+        run: |
+          set -euo pipefail
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'REVOKE SELECT ON shared.customers FROM npp_company_runtime'
+          if psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-172.sql; then
+            echo 'Migration incorrectly accepted missing runtime privilege'
+            exit 1
+          fi
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'GRANT SELECT ON shared.customers TO npp_company_runtime'
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-172.sql
+      - name: Elevated Company roles must fail closed
+        run: |
+          set -euo pipefail
+          for attr in SUPERUSER BYPASSRLS CREATEROLE CREATEDB REPLICATION; do
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "ALTER ROLE npp_company_runtime $attr"
+            if psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-172.sql; then
+              echo "Migration incorrectly accepted elevated role: $attr"
+              exit 1
+            fi
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "ALTER ROLE npp_company_runtime NO$attr"
+          done
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'GRANT pg_read_all_data TO npp_company_runtime'
+          if psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-172.sql; then
+            echo 'Migration incorrectly accepted predefined privileged role'
+            exit 1
+          fi
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'REVOKE pg_read_all_data FROM npp_company_runtime'
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'CREATE ROLE migration_172_elevated CREATEROLE; GRANT migration_172_elevated TO npp_company_runtime'
+          if psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-172.sql; then
+            echo 'Migration incorrectly accepted privileged membership'
+            exit 1
+          fi
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'REVOKE migration_172_elevated FROM npp_company_runtime; DROP ROLE migration_172_elevated'
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f /tmp/migration-172.sql

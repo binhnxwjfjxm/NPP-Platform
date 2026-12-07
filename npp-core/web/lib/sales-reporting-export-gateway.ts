@@ -5,7 +5,7 @@ import { requireNppWorkforceSessionToken } from './internal-auth-client';
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const REQUEST_TIMEOUT_MS = 300_000;
-const ALLOWED_QUERY = new Set(['from', 'to', 'warehouseId', 'productGroupId', 'brandId', 'customerGroupId', 'includeZeroProducts', 'dimension', 'format', 'column', 'quantityDisplay', 'sort']);
+const ALLOWED_QUERY = new Set(['from', 'to', 'warehouseId', 'productGroupId', 'brandId', 'customerGroupId', 'employeeIds', 'includeZeroProducts', 'dimension', 'format', 'column', 'quantityDisplay', 'sort']);
 const ACCEPTED_CONTENT_TYPES = Object.freeze([
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   'text/csv',
@@ -90,7 +90,7 @@ function safeQuery(params: URLSearchParams) {
   const outgoing = new URLSearchParams();
   for (const [name, value] of params.entries()) {
     if (!ALLOWED_QUERY.has(name)) continue;
-    if (value.length > 240) {
+    if (value.length > (name === 'employeeIds' ? 1850 : 240)) {
       throw new SalesReportingExportGatewayError(
         'SALES_REPORT_EXPORT_QUERY_INVALID',
         'Bộ lọc xuất báo cáo không hợp lệ',

@@ -364,7 +364,7 @@ export default function EmployeeWorkspace({ initialEmployees, branches: initialB
     setNotice(null);
     setEditorDetail(null);
     setDraft(emptyDraft(activeBranches[0]?.id ?? ''));
-    setCreatePolicyId(activePolicies[0]?.id ?? '');
+    setCreatePolicyId('');
     setCreatePolicyMode('NOW');
     setCreatePolicyEffectiveFrom(todayDate());
     setEditor({ mode: 'create', employeeId: null });
@@ -456,8 +456,10 @@ export default function EmployeeWorkspace({ initialEmployees, branches: initialB
             employmentType: draft.employmentType,
             assignmentEffectiveFrom: draft.assignmentEffectiveFrom,
             assignmentReason: draft.assignmentReason.trim(),
-            workPolicyId: createPolicyId,
-            policyEffectiveFrom: createPolicyMode === 'NOW' ? todayDate() : createPolicyEffectiveFrom,
+            ...(createPolicyId ? {
+              workPolicyId: createPolicyId,
+              policyEffectiveFrom: createPolicyMode === 'NOW' ? todayDate() : createPolicyEffectiveFrom,
+            } : {}),
           }),
     };
 
@@ -1521,15 +1523,15 @@ export default function EmployeeWorkspace({ initialEmployees, branches: initialB
                 {editor.mode === 'create' ? (
                   <>
                     <label>
-                      Chính sách làm việc
-                      <select value={createPolicyId} onChange={(event) => setCreatePolicyId(event.target.value)} required data-testid="employee-create-policy-select">
-                        <option value="">Chọn chính sách</option>
+                      Chính sách làm việc (không bắt buộc)
+                      <select value={createPolicyId} onChange={(event) => setCreatePolicyId(event.target.value)} data-testid="employee-create-policy-select">
+                        <option value="">Chưa áp dụng — bổ sung sau</option>
                         {activePolicies.map((policy) => (
                           <option key={policy.id} value={policy.id}>{policy.code} · {policy.name} · lần cập nhật {policy.version}</option>
                         ))}
                       </select>
                     </label>
-                    <fieldset className={localStyles.timingFieldset} data-testid="employee-create-policy-effective-mode">
+                    {createPolicyId ? <fieldset className={localStyles.timingFieldset} data-testid="employee-create-policy-effective-mode">
                       <legend>Thời điểm áp dụng chính sách</legend>
                       <label className={localStyles.checkOption}>
                         <input type="radio" name="employee-create-policy-effective-mode" checked={createPolicyMode === 'NOW'} onChange={() => { setCreatePolicyMode('NOW'); setCreatePolicyEffectiveFrom(todayDate()); }} />
@@ -1539,8 +1541,8 @@ export default function EmployeeWorkspace({ initialEmployees, branches: initialB
                         <input type="radio" name="employee-create-policy-effective-mode" checked={createPolicyMode === 'DATE'} onChange={() => setCreatePolicyMode('DATE')} />
                         <span><strong>Chọn ngày áp dụng</strong><small>Dùng khi chính sách bắt đầu vào ngày khác.</small></span>
                       </label>
-                    </fieldset>
-                    {createPolicyMode === 'DATE' ? (
+                    </fieldset> : null}
+                    {createPolicyId && createPolicyMode === 'DATE' ? (
                       <label>
                         Ngày áp dụng chính sách
                         <input
@@ -1552,12 +1554,12 @@ export default function EmployeeWorkspace({ initialEmployees, branches: initialB
                         />
                       </label>
                     ) : null}
-                    {!activePolicies.length ? <div className={styles.banner}>Chưa có chính sách làm việc đang hoạt động. Hãy tạo chính sách trước khi thêm nhân sự.</div> : null}
+                    {!activePolicies.length ? <div className={styles.banner}>Chưa có chính sách làm việc đang hoạt động. Có thể tạo hồ sơ trước và gán chính sách sau.</div> : null}
                   </>
                 ) : null}
                 <div className={styles.formActions}>
                   <button type="button" className={styles.secondaryButton} onClick={() => setEditor(null)}>Hủy</button>
-                  <button type="submit" className={styles.primaryButton} disabled={busy !== null || (editor.mode === 'create' && !createPolicyId)}>
+                  <button type="submit" className={styles.primaryButton} disabled={busy !== null}>
                     {busy === 'save' ? 'Đang lưu…' : editor.mode === 'create' ? 'Tạo hồ sơ' : 'Lưu thay đổi'}
                   </button>
                 </div>

@@ -1,0 +1,209 @@
+name: VPS production DB migration 172
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Rehearse on restored backup only, or explicitly apply 172
+        required: true
+        type: choice
+        default: rehearse
+        options:
+          - rehearse
+          - apply
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+jobs:
+  migrate-172:
+    if: >-
+      contains(fromJSON('["binhnxwjfjxm","khuongbinhinfo-a11y","gustavjung01"]'), github.actor) &&
+      github.ref == 'refs/heads/main' &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'issue_comment' && github.event.issue.number == 5 &&
+        !github.event.issue.pull_request &&
+        (github.event.comment.body == '/rehearse-vps-production-172' ||
+         github.event.comment.body == '/migrate-vps-production-172'))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: vps-production-db-migration
+      cancel-in-progress: false
+    env:
+      VPS_DB_HOST: ${{ vars.VPS_DB_HOST }}
+      VPS_COMPANY_HOST: ${{ vars.VPS_COMPANY_HOST }}
+      VPS_SSH_USER: ${{ vars.VPS_SSH_USER }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Resolve exact main and explicit mode
+        id: source
+        shell: bash
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          REQUEST_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          test "$sha" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [ "$GITHUB_EVENT_NAME" = issue_comment ]; then
+            case "$COMMENT_BODY" in
+              /rehearse-vps-production-172) mode=rehearse ;;
+              /migrate-vps-production-172) mode=apply ;;
+              *) exit 1 ;;
+            esac
+          else
+            mode="$REQUEST_MODE"
+          fi
+          [[ "$mode" = rehearse || "$mode" = apply ]]
+          grep -Fq "172_sales_order_employee_credit" npp-core/api/src/migrations/index.js
+          test -s database/migrations/sales/172_sales_order_employee_credit.sql
+          test -s npp-core/api/scripts/vps-production-migrate-sales-order-employee-credit-172.sh
+          # Only release the reviewed exact main after all its push CI completes.
+          if [ "$mode" = apply ]; then
+            runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$sha&event=push&per_page=100")"
+            jq -e '[.workflow_runs[] | select(.name == "Migration 172 transaction contract" and .status == "completed" and .conclusion == "success")] | length == 1' <<< "$runs" >/dev/null
+            jq -e '.workflow_runs | length > 0 and all(.[]; .status == "completed" and .conclusion == "success")' <<< "$runs" >/dev/null
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: Prepare SSH credentials
+        shell: bash
+        env:
+          DB_KEY: ${{ secrets.VPS_DB_SSH_KEY }}
+          COMPANY_KEY: ${{ secrets.VPS_COMPANY_SSH_KEY }}
+          MODE: ${{ steps.source.outputs.mode }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$VPS_SSH_USER"
+          prepare() {
+            local role="$1" host="$2" key="$3"
+            test -n "$host" && test -n "$key"
+            printf '%s\n' "$key" > "$RUNNER_TEMP/$role.key"
+            ssh-keygen -y -f "$RUNNER_TEMP/$role.key" >/dev/null
+            ssh-keyscan -T 10 -H "$host" > "$RUNNER_TEMP/$role.known" 2>/dev/null
+            test -s "$RUNNER_TEMP/$role.known"
+          }
+          prepare db "$VPS_DB_HOST" "$DB_KEY"
+          if [ "$MODE" = apply ]; then
+            prepare company "$VPS_COMPANY_HOST" "$COMPANY_KEY"
+          fi
+      - name: Verify active Company service and database identity
+        if: steps.source.outputs.mode == 'apply'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          helper_hash="$(sha256sum npp-core/api/scripts/verify-migration-171-company-runtime.mjs | awk '{print $1}')"
+          db_addresses="$(ssh -i "$RUNNER_TEMP/db.key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/db.known" "$VPS_SSH_USER@$VPS_DB_HOST" \
+            "ip -o -4 addr show scope global | awk '{print \$4}' | cut -d/ -f1 | paste -sd, -")"
+          [[ "$db_addresses" =~ ^[0-9.]+(,[0-9.]+)*$ ]]
+          ssh -i "$RUNNER_TEMP/company.key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/company.known" "$VPS_SSH_USER@$VPS_COMPANY_HOST" \
+            "bash -s -- '$helper_hash' '$db_addresses'" <<'REMOTE'
+          set -euo pipefail
+          active="$(readlink -f /srv/npp/company/current)"
+          [[ "$active" =~ ^/srv/npp/company/releases/[0-9a-f]{40}$ ]]
+          service=npp-company-api.service
+          systemctl is-active --quiet "$service"
+          pid="$(systemctl show -p MainPID --value "$service")"
+          test "$pid" -gt 0
+          test "$(sudo -n readlink -f "/proc/$pid/cwd")" = "$active"
+          test "$(sudo -n sha256sum "$active/npp-core/api/scripts/verify-migration-171-company-runtime.mjs" | awk '{print $1}')" = "$1"
+          # Inspect the actual Node server process in the systemd service cgroup.
+          group="$(systemctl show -p ControlGroup --value "$service")"
+          [[ "$group" = /* ]]
+          test -s "/sys/fs/cgroup$group/cgroup.procs" || test -r "/sys/fs/cgroup$group/cgroup.procs"
+          app_pids=()
+          while read -r candidate; do
+            [[ "$candidate" =~ ^[0-9]+$ ]] || exit 1
+            cwd="$(sudo -n readlink -f "/proc/$candidate/cwd" 2>/dev/null || true)"
+            [[ "$cwd" = "$active/npp-core/api" ]] || continue
+            if sudo -n cat "/proc/$candidate/cmdline" | tr '\0' '\n' | grep -Fx 'src/customer-portal-server.js' >/dev/null; then
+              app_pids+=("$candidate")
+            fi
+          done < "/sys/fs/cgroup$group/cgroup.procs"
+          test "${#app_pids[@]}" = 1
+          IFS=, read -r -a addresses <<< "$2"
+          port="$(sudo -n cat "/proc/${app_pids[0]}/environ" | sudo -n -u npp-company node \
+            "$active/npp-core/api/scripts/verify-migration-171-company-runtime.mjs" "${addresses[@]}")"
+          echo 'COMPANY_RUNTIME_DATABASE_IDENTITY=PASS'
+          [[ "$port" =~ ^[0-9]+$ ]]
+          for path in /health/live /health/ready; do
+            curl -fsS --max-time 10 -o /dev/null "http://127.0.0.1:$port$path"
+          done
+          echo 'COMPANY_ACTIVE_RELEASE_AND_HEALTH=PASS'
+          REMOTE
+      - name: Backup, restore rehearsal and explicit migration
+        id: migration
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          MODE: ${{ steps.source.outputs.mode }}
+        run: |
+          set -euo pipefail
+          ssh_opts=(-i "$RUNNER_TEMP/db.key" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/db.known")
+          target="$VPS_SSH_USER@$VPS_DB_HOST"
+          work="$(ssh "${ssh_opts[@]}" "$target" 'umask 077; mktemp -d /tmp/npp-migration-172.XXXXXXXX')"
+          [[ "$work" =~ ^/tmp/npp-migration-172\.[A-Za-z0-9]{8}$ ]]
+          cleanup() { ssh "${ssh_opts[@]}" "$target" "rm -rf -- '$work'" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          scp "${ssh_opts[@]}" database/migrations/sales/172_sales_order_employee_credit.sql "$target:$work/172.sql"
+          scp "${ssh_opts[@]}" npp-core/api/scripts/vps-production-migrate-sales-order-employee-credit-172.sh "$target:$work/run.sh"
+          out="$RUNNER_TEMP/migration-172.txt"
+          echo "report=$out" >> "$GITHUB_OUTPUT"
+          ssh "${ssh_opts[@]}" -o ServerAliveInterval=15 -o ServerAliveCountMax=40 "$target" \
+            "bash '$work/run.sh' '$MODE' '$SOURCE_SHA' '${{ github.run_id }}_${{ github.run_attempt }}' '$work/172.sql'" | tee "$out"
+      - name: Check Company health after apply
+        if: steps.source.outputs.mode == 'apply' && success()
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ssh -i "$RUNNER_TEMP/company.key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/company.known" "$VPS_SSH_USER@$VPS_COMPANY_HOST" \
+            "bash -s -- '$SOURCE_SHA'" <<'REMOTE'
+          set -euo pipefail
+          active="$(readlink -f /srv/npp/company/current)"
+          [[ "$active" =~ ^/srv/npp/company/releases/[0-9a-f]{40}$ ]]
+          systemctl is-active --quiet npp-company-api.service
+          port="$(sudo -n awk -F= '/^PORT=/{sub(/^PORT=/,""); gsub(/["\047]/,""); print; exit}' /etc/npp/company.env)"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          for path in /health/live /health/ready; do
+            curl -fsS --max-time 10 -o /dev/null "http://127.0.0.1:$port$path"
+          done
+          echo 'COMPANY_POST_MIGRATION_HEALTH=PASS'
+          REMOTE
+      - name: Record sanitized evidence
+        if: always() && steps.source.outputs.sha != ''
+        shell: bash
+        env:
+          REPORT_FILE: ${{ steps.migration.outputs.report }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          MODE: ${{ steps.source.outputs.mode }}
+          STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          {
+            printf '## Migration 172\n- Run: %s\n- Exact main: %s\n- Mode: %s\n- Workflow status: %s\n' "$GITHUB_RUN_ID" "$SOURCE_SHA" "$MODE" "$STATUS"
+            if [ -n "$REPORT_FILE" ] && [ -f "$REPORT_FILE" ]; then
+              printf '\n~~~text\n'
+              grep -E '^(DATABASE_PREFLIGHT|BACKUP_BYTES|RESTORE_REHEARSAL|PRODUCTION_MIGRATION|PRODUCTION_TRANSACTION|MIGRATION_172)=' "$REPORT_FILE" || true
+              printf '~~~\n'
+            fi
+          } > "$RUNNER_TEMP/migration-172-evidence.md"
+          gh issue comment 1357 --body-file "$RUNNER_TEMP/migration-172-evidence.md"

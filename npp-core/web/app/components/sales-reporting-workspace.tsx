@@ -33,6 +33,7 @@ type Filters = Readonly<{
   productGroupId: string;
   brandId: string;
   customerGroupId: string;
+  employeeIds: readonly string[];
   includeZeroProducts: boolean;
 }>;
 
@@ -48,6 +49,7 @@ const EMPTY_FILTERS: Filters = Object.freeze({
   productGroupId: '',
   brandId: '',
   customerGroupId: '',
+  employeeIds: Object.freeze([]),
   includeZeroProducts: false,
 });
 
@@ -265,6 +267,7 @@ async function requestReport(filters: Filters): Promise<SalesReportingDashboard>
   if (filters.productGroupId) query.set('productGroupId', filters.productGroupId);
   if (filters.brandId) query.set('brandId', filters.brandId);
   if (filters.customerGroupId) query.set('customerGroupId', filters.customerGroupId);
+  if (filters.employeeIds.length) query.set('employeeIds', filters.employeeIds.join(","));
   if (filters.includeZeroProducts) query.set('includeZeroProducts', 'true');
   const serialized = query.toString();
   const response = await fetch(`/api/reporting/sales${serialized ? `?${serialized}` : ''}`, {
@@ -302,9 +305,11 @@ export function SalesReportingWorkspace() {
         productGroupId: next.filters.productGroupId ?? '',
         brandId: next.filters.brandId ?? '',
         customerGroupId: next.filters.customerGroupId ?? '',
+        employeeIds: next.filters.employeeIds ?? [],
         includeZeroProducts: next.filters.includeZeroProducts === true,
       });
       setReport(next);
+      setSelectedRow(null);
       // The report already contains the authorized warehouse scope. Avoid a second concurrent DB request.
       setScopeWarehouses(next.scopeWarehouses);
       setScopeError('');
@@ -391,6 +396,12 @@ export function SalesReportingWorkspace() {
   const productGroupOptions = report?.classification.options.productGroups ?? [];
   const brandOptions = report?.classification.options.brands ?? [];
   const customerGroupOptions = report?.classification.options.customerGroups ?? [];
+  const employeeOptions = report?.employeeOptions ?? [];
+  const employeeChoices = [
+    ...employeeOptions,
+    ...draft.employeeIds.filter((id) => !employeeOptions.some((employee) => employee.id === id))
+      .map((id) => ({ id, code: null, name: 'Nhân viên đã chọn không phát sinh trong kỳ' })),
+  ];
   const totals = report?.breakdownTotals[activeDimension] ?? [];
   const filteredRows = useMemo(() => {
     const needle = analysisSearch.trim().toLocaleLowerCase('vi');
@@ -580,8 +591,31 @@ export function SalesReportingWorkspace() {
               <button type="submit" className={styles.primaryButton} disabled={busy}>{busy ? 'Đang cập nhật…' : 'Áp dụng'}</button>
             </div>
           </div>
+          <details className={styles.employeeFilter}>
+            <summary>Nhân viên bán hàng · {draft.employeeIds.length ? `Đã chọn ${draft.employeeIds.length}` : 'Tất cả'}</summary>
+            <div className={styles.employeeFilterBody}>
+              <button type="button" className={styles.secondaryButton} disabled={busy || !draft.employeeIds.length}
+                onClick={() => setDraft((current) => ({ ...current, employeeIds: [] }))}>Bỏ chọn tất cả</button>
+              <div className={styles.employeeChoices} role="group" aria-label="Lọc theo nhân viên hưởng doanh số">
+                {employeeChoices.map((employee) => (
+                  <label key={employee.id}>
+                    <input type="checkbox" checked={draft.employeeIds.includes(employee.id)}
+                      disabled={busy || (draft.employeeIds.length >= 50 && !draft.employeeIds.includes(employee.id))}
+                      onChange={(event) => {
+                        const checked = event.target.checked;
+                        setDraft((current) => ({ ...current, employeeIds: checked
+                          ? [...current.employeeIds, employee.id] : current.employeeIds.filter((id) => id !== employee.id) }));
+                      }} />
+                    {[employee.code, employee.name].filter(Boolean).join(' — ')}
+                  </label>
+                ))}
+                {!employeeChoices.length ? <span>Chưa có nhân viên phát sinh doanh số trong kỳ.</span> : null}
+              </div>
+              <small>Chọn tối đa 50 nhân viên rồi bấm Áp dụng. Báo cáo và file xuất dùng cùng bộ lọc.</small>
+            </div>
+          </details>
           <div className={styles.filterFooter}>
-            <span>{periodDescription}</span>
+            <span>{periodDescription}{applied.employeeIds.length ? ` · ${applied.employeeIds.length} nhân viên` : ''}</span>
             <button type="button" onClick={saveView}>Lưu chế độ xem</button>
             {savedNotice ? <span className={styles.savedNotice} role="status">{savedNotice}</span> : null}
           </div>
