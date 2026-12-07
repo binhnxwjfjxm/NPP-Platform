@@ -6,6 +6,7 @@ import { getPool, closePool } from '../src/db/pool.js';
 import { startServer } from '../src/server.js';
 import * as branchService from '../src/services/branch.js';
 import * as employeeService from '../src/services/employee.js';
+import { createWorkPolicyVersion } from '../src/services/workforce.js';
 
 function testEnv(overrides = {}) {
   return {
@@ -295,6 +296,87 @@ test('Employee API — authenticated idempotent create writes one employee and a
       [config.installationId, firstBody.data.id],
     );
     assert.equal(auditCount.rows[0].count, 1);
+  } finally {
+    if (server) await closeServer(server);
+    await closePool();
+  }
+});
+
+test('Employee API — optional policy assignment commits both audits atomically and replays without duplicates', async () => {
+  const config = loadConfig(testEnv({ PORT: '3011' }));
+  const pool = getPool(config);
+  let server;
+  try {
+    const branch = await createBranch(pool, config.installationId);
+    const policyResult = await createWorkPolicyVersion(pool, {
+      installationId: config.installationId,
+      actorId: 'test:user',
+      payload: {
+        code: 'KD-' + randomUUID(),
+        name: 'Nhân viên kinh doanh',
+        timeMode: 'FIXED',
+        fixedStartTime: '08:00',
+        fixedEndTime: '17:00',
+        workingDays: [1, 2, 3, 4, 5, 6],
+        breakMinutes: 60,
+        attendanceMethod: 'MANUAL',
+        attendanceBasis: 'TIME',
+        effectiveFrom: '2020-01-01',
+      },
+    });
+    assert.ok(policyResult.ok, policyResult.message);
+    server = await startServer({ config });
+    const payload = {
+      code: 'NV-' + randomUUID().slice(0, 8).toUpperCase(),
+      fullName: 'Nhân sự kinh doanh qua API',
+      branchId: branch.id,
+      workPolicyId: policyResult.policy.id,
+    };
+    const key = 'employee-policy-' + randomUUID();
+    const request = () => fetch('http://127.0.0.1:3011/api/employees', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + config.backendApiToken,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': key,
+      },
+      body: JSON.stringify(payload),
+    });
+    const first = await request();
+    const firstBody = await first.json();
+    assert.equal(first.status, 201, JSON.stringify(firstBody));
+    const employeeId = firstBody.data.id;
+    const replay = await request();
+    assert.equal(replay.status, 201);
+    assert.equal((await replay.json()).data.id, employeeId);
+
+    const employeeCount = await pool.query(
+      'SELECT count(*)::int AS count FROM shared.employees WHERE installation_id = $1 AND code = $2',
+      [config.installationId, payload.code],
+    );
+    assert.equal(employeeCount.rows[0].count, 1);
+    const assignments = await pool.query(
+      'SELECT id, work_policy_id FROM shared.employee_work_policy_assignments WHERE installation_id = $1 AND employee_id = $2',
+      [config.installationId, employeeId],
+    );
+    assert.equal(assignments.rows.length, 1);
+    assert.equal(assignments.rows[0].work_policy_id, policyResult.policy.id);
+
+    const employeeAudits = await pool.query(
+      "SELECT count(*)::int AS count FROM shared.core_audit_records WHERE installation_id = $1 AND resource_type = 'employee' AND resource_id = $2",
+      [config.installationId, employeeId],
+    );
+    const policyAudits = await pool.query(
+      "SELECT count(*)::int AS count FROM shared.core_audit_records WHERE installation_id = $1 AND resource_type = 'employee-work-policy' AND resource_id = $2",
+      [config.installationId, assignments.rows[0].id],
+    );
+    assert.equal(employeeAudits.rows[0].count, 1);
+    assert.equal(policyAudits.rows[0].count, 1);
+    const users = await pool.query(
+      'SELECT count(*)::int AS count FROM shared.users WHERE installation_id = $1 AND employee_id = $2',
+      [config.installationId, employeeId],
+    );
+    assert.equal(users.rows[0].count, 0);
   } finally {
     if (server) await closeServer(server);
     await closePool();

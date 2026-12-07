@@ -266,7 +266,9 @@ async function handleCreate(req, res, context) {
                 },
               }));
             }
-            return { employee };
+            // Creation and optional policy assignment are two distinct audited
+            // effects in the same atomic transaction, not a duplicate write.
+            return { employee, expectedAuditCount: serviceResult.policyAssignment ? 2 : 1 };
           },
         });
 
