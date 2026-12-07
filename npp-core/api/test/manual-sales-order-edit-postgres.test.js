@@ -2,6 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
+import { readFile } from 'node:fs/promises';
+import { createEmployee } from '../src/services/employee.js';
+import { normalizeFilters } from '../src/routes/reporting-common.js';
+import { normalizeSalesClassificationFilters } from '../src/routes/reporting-sales-classification.js';
+import { salesReport } from '../src/routes/reporting-sales.js';
+import { createSalesReportingExport, normalizeSalesReportingExportSelection } from '../src/services/reporting-sales-export.js';
 import { loadConfig } from '../src/config.js';
 import { getPool, closePool } from '../src/db/pool.js';
 import {
@@ -288,6 +294,14 @@ test('Giao thủ công sửa SKU, Xuất kho và Hoàn thành đơn giữ nguồ
     try {
       await client.query('BEGIN');
       const context = requestContext(config.installationId, fixture.warehouseId, `req-${randomUUID()}`);
+      const longResult = await createEmployee(client, { installationId: config.installationId, createdBy: context.actorId, payload: { code: 'LONG', fullName: 'Anh Long' } });
+      const khangResult = await createEmployee(client, { installationId: config.installationId, createdBy: context.actorId, payload: { code: 'KHANG', fullName: 'Anh Khang' } });
+      assert.equal(longResult.ok, true, JSON.stringify(longResult));
+      assert.equal(khangResult.ok, true, JSON.stringify(khangResult));
+      assert.equal(longResult.policyAssignment, null);
+      const long = longResult.employee.id;
+      const khang = khangResult.employee.id;
+      await client.query('UPDATE shared.customers SET responsible_employee_id=$1 WHERE installation_id=$2 AND id=$3', [long, config.installationId, fixture.customerId]);
       const sourceId = `CUSTOMER-ORDER-${randomUUID()}`;
       const created = await createSalesOrder(client, {
         requestContext: context,
@@ -320,6 +334,26 @@ test('Giao thủ công sửa SKU, Xuất kho và Hoàn thành đơn giữ nguồ
       });
       assert.equal(confirmed.ok, true, JSON.stringify(confirmed));
       assert.equal(confirmed.salesOrder.deliveryExecutionMode, 'MANUAL');
+      const readCredit = async () => (await client.query('SELECT sales_credit_employee_id, sales_credit_employee_source, created_by, source_employee_id FROM sales.sales_orders WHERE installation_id=$1 AND id=$2', [config.installationId, created.salesOrder.id])).rows[0];
+      assert.deepEqual(await readCredit(), { sales_credit_employee_id: long, sales_credit_employee_source: 'customer-assignment', created_by: context.actorId, source_employee_id: null });
+      await client.query('UPDATE shared.customers SET responsible_employee_id=$1 WHERE installation_id=$2 AND id=$3', [khang, config.installationId, fixture.customerId]);
+      const filtersFor = (ids) => normalizeSalesClassificationFilters({ employeeIds: ids.join(',') }, normalizeFilters({ warehouseId: fixture.warehouseId }));
+      const longReport = await salesReport(client, context, filtersFor([long]), [fixture.warehouseId]);
+      const khangReport = await salesReport(client, context, filtersFor([khang]), [fixture.warehouseId]);
+      const combinedReport = await salesReport(client, context, filtersFor([long, khang]), [fixture.warehouseId]);
+      assert.equal(longReport.reconciliation.ok, true);
+      assert.equal(longReport.breakdowns.employees[0].id, long);
+      assert.equal(longReport.summary.effectiveOrderCount, '1');
+      assert.equal(khangReport.summary.effectiveOrderCount, '0');
+      assert.deepEqual(combinedReport.summary.revenues, longReport.summary.revenues);
+      assert.deepEqual(longReport.employeeOptions.map((employee) => employee.id), [long]);
+      const selection = normalizeSalesReportingExportSelection({ dimension: 'employees', format: 'csv', columns: ['name', 'revenue'] });
+      const artifact = await createSalesReportingExport(client, { requestContext: context, filters: filtersFor([long]), warehouseIds: [fixture.warehouseId], selection });
+      try {
+        const csv = await readFile(artifact.filePath, 'utf8');
+        assert.match(csv, /Anh Long/);
+        assert.doesNotMatch(csv, /Anh Khang/);
+      } finally { await artifact.cleanup(); }
 
       const added = await quickEditManualSalesOrder(client, {
         requestContext: { ...context, requestId: `req-${randomUUID()}` },
@@ -334,6 +368,7 @@ test('Giao thủ công sửa SKU, Xuất kho và Hoàn thành đơn giữ nguồ
         idempotencyKey: `manual-edit-add.${randomUUID()}`,
       });
       assert.equal(added.ok, true, JSON.stringify(added));
+      assert.equal((await readCredit()).sales_credit_employee_id, long);
       const addedCurrent = added.salesOrder.versions.find(
         (version) => String(version.versionNumber) === String(added.salesOrder.currentVersionNumber),
       );

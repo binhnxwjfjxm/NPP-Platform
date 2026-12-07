@@ -493,6 +493,7 @@ export async function handleReportingRoutes(req, res, options) {
       brandId: url.searchParams.get('brandId'),
       customerGroupId: url.searchParams.get('customerGroupId'),
       includeZeroProducts: url.searchParams.get('includeZeroProducts'),
+      employeeIds: url.searchParams.get('employeeIds'),
     }, normalized);
     if (!salesFilters.ok) {
       sendNormalizedError(res, salesFilters, options);

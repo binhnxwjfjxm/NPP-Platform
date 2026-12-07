@@ -22,7 +22,7 @@ test('Issue #1110 Lô A shows policy coverage and bulk assignment in the employe
   assert.match(workspace, /Danh sách đang lọc/);
 });
 
-test('Issue #1110 Lô A requires policy assignment when creating staff in the workforce UI', async () => {
+test('Issue #1110 Lô A allows creating staff without a policy in the workforce UI', async () => {
   const workspace = await source('app/workforce/employees/employee-workspace.tsx');
 
   assert.match(workspace, /employee-create-policy-select/);
@@ -30,6 +30,10 @@ test('Issue #1110 Lô A requires policy assignment when creating staff in the wo
   assert.match(workspace, /createPolicyMode === 'NOW' \? todayDate\(\) : createPolicyEffectiveFrom/);
   assert.match(workspace, /employee-create-policy-effective-mode/);
   assert.match(workspace, /Chưa có chính sách làm việc đang hoạt động/);
+  assert.match(workspace, /setCreatePolicyId\(''\)/);
+  assert.match(workspace, /Chưa áp dụng — bổ sung sau/);
+  assert.doesNotMatch(workspace, /required data-testid="employee-create-policy-select"/);
+  assert.doesNotMatch(workspace, /editor\.mode === 'create' && !createPolicyId/);
 });
 
 test('Issue #1110 Lô A makes historical bootstrap explicit and canonical-idempotent', async () => {

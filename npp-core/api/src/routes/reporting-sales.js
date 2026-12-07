@@ -5,6 +5,15 @@ import {
   filterSalesFactsForDimension,
 } from './reporting-sales-classification.js';
 
+// All sales report and export queries resolve one installation-scoped employee per order.
+export const SALES_CREDIT_EMPLOYEE_JOINS = `
+         LEFT JOIN shared.employees source_employee ON source_employee.installation_id = so.installation_id AND source_employee.id = so.source_employee_id
+         LEFT JOIN shared.users creator_user ON creator_user.installation_id = so.installation_id AND so.created_by = ('user:' || creator_user.id::text)
+         LEFT JOIN shared.employees creator_employee ON creator_employee.installation_id = creator_user.installation_id AND creator_employee.id = creator_user.employee_id
+         LEFT JOIN shared.employees credit_employee ON credit_employee.installation_id = so.installation_id
+           AND credit_employee.id = CASE WHEN so.sales_credit_employee_source IS NOT NULL
+             THEN so.sales_credit_employee_id ELSE COALESCE(source_employee.id, creator_employee.id) END`;
+
 const SCALE = 1_000_000n;
 const PERCENT_SCALE = 10_000n;
 
@@ -267,7 +276,7 @@ function quality(facts) {
   if (customerGroupLegacyFallbackCount) warnings.push('Một phần đơn cũ chưa có ảnh chụp Loại khách để truy vết lịch sử; phân tích Nhóm khách vẫn dùng danh mục khách hàng hiện tại.');
   if (productGroupLegacyFallbackCount) warnings.push('Có dòng doanh thu thuộc sản phẩm hiện chưa được phân loại trong Danh mục sản phẩm.');
   if (unitNameLegacyFallbackCount) warnings.push('Một phần dòng hàng cũ chưa có tên ĐVT lịch sử; báo cáo đang ghi rõ phần dùng tên ĐVT hiện tại để tham chiếu.');
-  if (unattributedEmployeeCount) warnings.push('Có dòng doanh thu chưa xác định được Nhân viên bán hàng từ nguồn đơn/người tạo.');
+  if (unattributedEmployeeCount) warnings.push('Có dòng doanh thu chưa xác định được Nhân viên bán hàng.');
   return Object.freeze({ customerGroupLegacyFallbackCount: String(customerGroupLegacyFallbackCount), productGroupLegacyFallbackCount: String(productGroupLegacyFallbackCount), unitNameLegacyFallbackCount: String(unitNameLegacyFallbackCount), unattributedEmployeeCount: String(unattributedEmployeeCount), warnings: Object.freeze(warnings) });
 }
 
@@ -337,18 +346,21 @@ export async function salesReport(adapter, requestContext, filters, warehouseIds
     query: (statement, values) => runSalesQueryWithBudget(adapter, ++queryNumber, statement, values),
   };
   const previous = previousPeriod(filters);
-  const factParams = [requestContext.installationId, warehouseIds, filters.fromInstant, filters.toExclusiveInstant, filters.warehouseId, previous.fromInstant];
-  const currentParams = [requestContext.installationId, warehouseIds, filters.fromInstant, filters.toExclusiveInstant, filters.warehouseId];
-  const [scopeWarehouses, summaryResult, factResult, documentsResult, productGroupsResult, productBrandsResult, customerGroupsResult, catalogProductsResult] = await Promise.all([
+  const employeeIds = filters.employeeIds ?? [];
+  const factParams = [requestContext.installationId, warehouseIds, filters.fromInstant, filters.toExclusiveInstant, filters.warehouseId, previous.fromInstant, employeeIds];
+  const currentParams = [requestContext.installationId, warehouseIds, filters.fromInstant, filters.toExclusiveInstant, filters.warehouseId, employeeIds];
+  const [scopeWarehouses, summaryResult, factResult, documentsResult, productGroupsResult, productBrandsResult, customerGroupsResult, catalogProductsResult, employeeOptionsResult] = await Promise.all([
     salesScopeWarehouses(boundedAdapter, requestContext, warehouseIds),
     boundedAdapter.query(`SELECT count(*)::text AS all_order_count,
               count(*) FILTER (WHERE so.status IN ('confirmed','closed'))::text AS effective_order_count,
               count(*) FILTER (WHERE so.status = 'cancelled')::text AS cancelled_order_count,
               count(DISTINCT so.customer_id) FILTER (WHERE so.status IN ('confirmed','closed'))::text AS buyer_count
          FROM sales.sales_orders so
+         ${SALES_CREDIT_EMPLOYEE_JOINS}
         WHERE so.installation_id = $1 AND so.warehouse_id = ANY($2::uuid[])
           AND so.confirmed_at >= $3::timestamptz AND so.confirmed_at < $4::timestamptz
-          AND ($5::uuid IS NULL OR so.warehouse_id = $5::uuid)`, currentParams),
+          AND ($5::uuid IS NULL OR so.warehouse_id = $5::uuid)
+          AND (cardinality($6::uuid[]) = 0 OR credit_employee.id = ANY($6::uuid[]))`, currentParams),
     boundedAdapter.query(`SELECT CASE WHEN so.confirmed_at >= $3::timestamptz THEN 'current' ELSE 'previous' END AS period,
               (so.confirmed_at AT TIME ZONE '${BUSINESS_TIMEZONE}')::date::text AS business_date,
               so.id AS sales_order_id, so.order_number, so.source_employee_id, so.created_by,
@@ -374,10 +386,10 @@ export async function salesReport(adapter, requestContext, filters, warehouseIds
               CASE WHEN line.reporting_dimension_snapshot_captured THEN line.unit_name_snapshot ELSE unit.name END AS unit_name,
               CASE WHEN line.reporting_dimension_snapshot_captured THEN 'snapshot' WHEN unit.id IS NOT NULL THEN 'legacy-current-master' ELSE 'legacy-unavailable' END AS unit_name_source,
               line.ordered_quantity::text, line.line_total::text,
-              COALESCE(source_employee.id, creator_employee.id) AS employee_id,
-              COALESCE(source_employee.code, creator_employee.code) AS employee_code,
-              COALESCE(source_employee.full_name, creator_employee.full_name) AS employee_name,
-              CASE WHEN source_employee.id IS NOT NULL THEN 'order-source' WHEN creator_employee.id IS NOT NULL THEN 'creator-user' ELSE 'unavailable' END AS employee_source
+              credit_employee.id AS employee_id,
+              credit_employee.code AS employee_code,
+              credit_employee.full_name AS employee_name,
+              COALESCE(so.sales_credit_employee_source, CASE WHEN source_employee.id IS NOT NULL THEN 'order-source' WHEN creator_employee.id IS NOT NULL THEN 'creator-user' ELSE 'unavailable' END) AS employee_source
          FROM sales.sales_orders so
          JOIN LATERAL (SELECT version.* FROM sales.sales_order_versions version WHERE version.installation_id = so.installation_id AND version.sales_order_id = so.id AND version.version_status IN ('confirmed','superseded') ORDER BY version.version_number DESC LIMIT 1) sov ON true
          JOIN sales.sales_order_version_lines line ON line.installation_id = sov.installation_id AND line.sales_order_version_id = sov.id
@@ -388,20 +400,21 @@ export async function salesReport(adapter, requestContext, filters, warehouseIds
          LEFT JOIN shared.product_categories product_category ON product_category.installation_id = product.installation_id AND product_category.id = product.category_id
          LEFT JOIN shared.product_brands product_brand ON product_brand.installation_id = product.installation_id AND product_brand.id = product.brand_id
          LEFT JOIN shared.units_of_measure unit ON unit.installation_id = line.installation_id AND unit.id = line.unit_id
-         LEFT JOIN shared.employees source_employee ON source_employee.installation_id = so.installation_id AND source_employee.id = so.source_employee_id
-         LEFT JOIN shared.users creator_user ON creator_user.installation_id = so.installation_id AND so.created_by = ('user:' || creator_user.id::text)
-         LEFT JOIN shared.employees creator_employee ON creator_employee.installation_id = creator_user.installation_id AND creator_employee.id = creator_user.employee_id
+         ${SALES_CREDIT_EMPLOYEE_JOINS}
         WHERE so.installation_id = $1 AND so.warehouse_id = ANY($2::uuid[])
           AND so.confirmed_at >= $6::timestamptz AND so.confirmed_at < $4::timestamptz
           AND ($5::uuid IS NULL OR so.warehouse_id = $5::uuid) AND so.status IN ('confirmed','closed')
+          AND (cardinality($7::uuid[]) = 0 OR credit_employee.id = ANY($7::uuid[]))
         ORDER BY so.confirmed_at, so.id, line.line_number`, factParams),
     boundedAdapter.query(`SELECT so.id AS sales_order_id, so.order_number, so.status, so.fulfillment_status, so.delivery_status, so.settlement_status, so.confirmed_at, so.warehouse_id,
               sov.currency_code, sov.total::text AS total_value, sov.customer_id, sov.customer_code_snapshot AS customer_code, sov.customer_name_snapshot AS customer_name
          FROM sales.sales_orders so
          JOIN LATERAL (SELECT version.* FROM sales.sales_order_versions version WHERE version.installation_id = so.installation_id AND version.sales_order_id = so.id AND version.version_status IN ('confirmed','superseded') ORDER BY version.version_number DESC LIMIT 1) sov ON true
+         ${SALES_CREDIT_EMPLOYEE_JOINS}
         WHERE so.installation_id = $1 AND so.warehouse_id = ANY($2::uuid[])
           AND so.confirmed_at >= $3::timestamptz AND so.confirmed_at < $4::timestamptz
           AND ($5::uuid IS NULL OR so.warehouse_id = $5::uuid) AND so.status IN ('confirmed','closed')
+          AND (cardinality($6::uuid[]) = 0 OR credit_employee.id = ANY($6::uuid[]))
         ORDER BY so.confirmed_at DESC, so.id DESC LIMIT 200`, currentParams),
     boundedAdapter.query(`SELECT category.id, category.code, category.name, category.parent_category_id
          FROM shared.product_categories category
@@ -447,6 +460,17 @@ export async function salesReport(adapter, requestContext, filters, warehouseIds
           ORDER BY category.code NULLS LAST, brand.code NULLS LAST, product.code, variant.sku, variant.id`,
         [requestContext.installationId, filters.productGroupId, filters.brandId])
       : Promise.resolve({ rows: [] }),
+    // Keep choices independent of the chosen employee(s), but within the same
+    // authorized warehouse and current/comparison period.
+    boundedAdapter.query(`SELECT DISTINCT credit_employee.id, credit_employee.code, credit_employee.full_name AS name
+         FROM sales.sales_orders so
+         ${SALES_CREDIT_EMPLOYEE_JOINS}
+        WHERE so.installation_id = $1 AND so.warehouse_id = ANY($2::uuid[])
+          AND so.confirmed_at >= $3::timestamptz AND so.confirmed_at < $4::timestamptz
+          AND ($5::uuid IS NULL OR so.warehouse_id = $5::uuid)
+          AND credit_employee.id IS NOT NULL
+        ORDER BY credit_employee.code, credit_employee.id`,
+      [requestContext.installationId, warehouseIds, previous.fromInstant, filters.toExclusiveInstant, filters.warehouseId]),
   ]);
 
   const allFacts = mapRows(factResult.rows);
@@ -505,9 +529,11 @@ export async function salesReport(adapter, requestContext, filters, warehouseIds
       brandId: filters.brandId ?? null,
       customerGroupId: filters.customerGroupId ?? null,
       includeZeroProducts: Boolean(filters.includeZeroProducts),
+      employeeIds: Object.freeze([...employeeIds]),
     }),
     scopeWarehouses: mapRows(scopeWarehouses.rows),
-    basis: Object.freeze({ date: 'sales.sales_orders.confirmed_at', revenue: 'sum(sales.sales_order_version_lines.line_total), reconciled exactly to latest confirmed/superseded version total', quantity: 'ordered_quantity is only shown on product rows where the product identity is explicit; quantities are never aggregated across different units or unrelated products', classification: 'customer group uses the current customer master and only filters the customer breakdown; product group, brand and zero-product options only filter the product breakdown; summary, trend, documents, reconciliation and other breakdowns remain on the full selected period and warehouse scope', employee: 'sales_orders.source_employee_id, otherwise creator user employee mapping; customer responsible employee is not used', historicalDimensions: 'customer group analysis uses the current customer master; confirmed customer-group snapshots remain immutable for audit; product group and brand analysis use the current product master; product-group snapshots remain immutable for audit; brand is not snapshotted on historical order lines; unit history still uses confirmed snapshots when captured with explicit legacy fallback', effectiveStates: Object.freeze(['confirmed', 'closed']) }),
+    employeeOptions: mapRows(employeeOptionsResult.rows),
+    basis: Object.freeze({ date: 'sales.sales_orders.confirmed_at', revenue: 'sum(sales.sales_order_version_lines.line_total), reconciled exactly to latest confirmed/superseded version total', quantity: 'ordered_quantity is only shown on product rows where the product identity is explicit; quantities are never aggregated across different units or unrelated products', classification: 'customer group uses the current customer master and only filters the customer breakdown; product group, brand and zero-product options only filter the product breakdown; summary, trend, documents, reconciliation and other breakdowns remain on the selected period, warehouse and employee scope', employee: 'immutable first-confirmation sales credit; legacy orders use source_employee_id or creator user mapping without current customer reassignment', historicalDimensions: 'customer group analysis uses the current customer master; confirmed customer-group snapshots remain immutable for audit; product group and brand analysis use the current product master; product-group snapshots remain immutable for audit; brand is not snapshotted on historical order lines; unit history still uses confirmed snapshots when captured with explicit legacy fallback', effectiveStates: Object.freeze(['confirmed', 'closed']) }),
     comparison: Object.freeze({ current: Object.freeze({ from: filters.from, to: filters.to, dayCount: previous.dayCount }), previous: Object.freeze({ from: previous.from, to: previous.to, dayCount: previous.dayCount }) }),
     summary: Object.freeze({ ...summaryCounts, revenues, quantities, soldProductCount }),
     breakdowns,

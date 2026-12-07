@@ -9,7 +9,7 @@ import {
   sanitizeSheetName,
   writeStoredZip,
 } from '../backup/artifacts.js';
-import { reportingSalesInternals, salesReport } from '../routes/reporting-sales.js';
+import { reportingSalesInternals, salesReport, SALES_CREDIT_EMPLOYEE_JOINS } from '../routes/reporting-sales.js';
 
 const FORMATS = new Set(['xlsx', 'csv']);
 const ANALYSIS_DIMENSION_KEYS = Object.freeze(['products', 'customerGroups', 'channels', 'productGroups']);
@@ -95,6 +95,7 @@ const SOURCE_LABELS = Object.freeze({
   'legacy-current-master': 'Danh mục hiện tại cho dữ liệu cũ',
   'legacy-unavailable': 'Dữ liệu cũ chưa có nguồn thay thế',
   'order-source': 'Nhân viên trên đơn',
+  'customer-assignment': 'Nhân viên phụ trách khách khi xác nhận đơn',
   'creator-user': 'Nhân viên của người tạo đơn',
   unavailable: 'Chưa xác định',
   'current-master-zero': 'Danh mục hiện tại · Không phát sinh',
@@ -726,6 +727,7 @@ async function loadSalesMatrixFacts(pool, requestContext, filters, warehouseIds)
     LEFT JOIN shared.units_of_measure unit
       ON unit.installation_id = line.installation_id
      AND unit.id = line.unit_id
+   ${SALES_CREDIT_EMPLOYEE_JOINS}
    WHERE so.installation_id = $1
      AND so.warehouse_id = ANY($2::uuid[])
      AND so.confirmed_at >= $3::timestamptz
@@ -735,6 +737,7 @@ async function loadSalesMatrixFacts(pool, requestContext, filters, warehouseIds)
      AND ($6::uuid IS NULL OR (CASE WHEN line.reporting_dimension_snapshot_captured THEN line.product_category_id_snapshot ELSE product.category_id END) = $6::uuid)
      AND ($7::uuid IS NULL OR product.brand_id = $7::uuid)
      AND ($8::uuid IS NULL OR customer.group_id = $8::uuid)
+     AND (cardinality($9::uuid[]) = 0 OR credit_employee.id = ANY($9::uuid[]))
    ORDER BY line.item_name_snapshot, line.sku_snapshot, so.id, line.line_number`, [
     requestContext.installationId,
     warehouseIds,
@@ -744,6 +747,7 @@ async function loadSalesMatrixFacts(pool, requestContext, filters, warehouseIds)
     filters.productGroupId ?? null,
     filters.brandId ?? null,
     filters.customerGroupId ?? null,
+    filters.employeeIds ?? [],
   ]);
   return result.rows ?? [];
 }

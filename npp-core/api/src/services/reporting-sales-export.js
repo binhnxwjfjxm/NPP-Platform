@@ -5,7 +5,7 @@ import { finished } from 'node:stream/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { sanitizeSheetName, writeStoredZip } from '../backup/artifacts.js';
-import { reportingSalesInternals, salesReport } from '../routes/reporting-sales.js';
+import { reportingSalesInternals, salesReport, SALES_CREDIT_EMPLOYEE_JOINS } from '../routes/reporting-sales.js';
 import {
   createSalesReportingExport as createBaseSalesReportingExport,
   normalizeSalesReportingExportSelection as normalizeBaseSalesReportingExportSelection,
@@ -623,15 +623,17 @@ async function loadSalesAnalysisFacts(pool, requestContext, filters, warehouseId
        ORDER BY pv.is_sellable DESC, pv.conversion_to_base DESC, pv.id LIMIT 1
     ) carton_variant ON true
     LEFT JOIN shared.units_of_measure carton_unit ON carton_unit.installation_id = line.installation_id AND carton_unit.id = carton_variant.unit_id
+   ${SALES_CREDIT_EMPLOYEE_JOINS}
    WHERE so.installation_id = $1 AND so.warehouse_id = ANY($2::uuid[])
      AND so.confirmed_at >= $3::timestamptz AND so.confirmed_at < $4::timestamptz
      AND ($5::uuid IS NULL OR so.warehouse_id = $5::uuid) AND so.status IN ('confirmed','closed')
      AND ($6::uuid IS NULL OR product.category_id = $6::uuid)
      AND ($7::uuid IS NULL OR product.brand_id = $7::uuid)
      AND ($8::uuid IS NULL OR customer.group_id = $8::uuid)
+     AND (cardinality($9::uuid[]) = 0 OR credit_employee.id = ANY($9::uuid[]))
    ORDER BY product.name, line.sku_snapshot, so.id, line.line_number`, [
     requestContext.installationId, warehouseIds, filters.fromInstant, filters.toExclusiveInstant, filters.warehouseId,
-    filters.productGroupId ?? null, filters.brandId ?? null, filters.customerGroupId ?? null,
+    filters.productGroupId ?? null, filters.brandId ?? null, filters.customerGroupId ?? null, filters.employeeIds ?? [],
   ]);
   return result.rows ?? [];
 }

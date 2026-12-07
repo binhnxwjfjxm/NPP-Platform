@@ -145,6 +145,12 @@ export function normalizeSalesClassificationFilters(input = {}, baseFilters = {}
   );
   if (!customerGroup.ok) return customerGroup;
 
+  const rawEmployeeIds = text(input.employeeIds);
+  const employeeIds = rawEmployeeIds ? rawEmployeeIds.split(',').map((value) => value.trim().toLowerCase()) : [];
+  if (employeeIds.length > 50 || employeeIds.some((value) => !UUID_PATTERN.test(value))) {
+    return failure('INVALID_SALES_EMPLOYEES', 'Chọn tối đa 50 nhân viên hợp lệ để lọc báo cáo');
+  }
+
   const includeZeroProducts = booleanFlag(input.includeZeroProducts);
   if (!includeZeroProducts.ok) return includeZeroProducts;
 
@@ -155,6 +161,7 @@ export function normalizeSalesClassificationFilters(input = {}, baseFilters = {}
     brandId: brand.value,
     customerGroupId: customerGroup.value,
     includeZeroProducts: includeZeroProducts.value,
+    employeeIds: Object.freeze([...new Set(employeeIds)]),
   });
 }
 

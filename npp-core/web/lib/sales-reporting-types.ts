@@ -6,6 +6,7 @@ export type SalesReportingFilters = Readonly<{
   brandId: string | null;
   customerGroupId: string | null;
   includeZeroProducts: boolean;
+  employeeIds?: readonly string[];
 }>;
 
 export type SalesScopeWarehouse = Readonly<{
@@ -101,6 +102,7 @@ export type SalesReportingDashboard = Readonly<{
   timezone: 'Asia/Ho_Chi_Minh';
   filters: SalesReportingFilters;
   scopeWarehouses: readonly SalesScopeWarehouse[];
+  employeeOptions?: readonly SalesClassificationOption[];
   basis: Readonly<{
     date: string;
     revenue: string;
