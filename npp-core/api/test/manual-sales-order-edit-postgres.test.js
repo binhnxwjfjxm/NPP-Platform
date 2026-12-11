@@ -239,6 +239,7 @@ async function seedFixture(pool, installationId) {
   }
 
   return {
+    branchId,
     warehouseId,
     customerId,
     addressId,
@@ -295,7 +296,7 @@ test('Giao thủ công sửa SKU, Xuất kho và Hoàn thành đơn giữ nguồ
       await client.query('BEGIN');
       const context = requestContext(config.installationId, fixture.warehouseId, `req-${randomUUID()}`);
       const longResult = await createEmployee(client, { installationId: config.installationId, createdBy: context.actorId, payload: { code: 'LONG', fullName: 'Anh Long' } });
-      const khangResult = await createEmployee(client, { installationId: config.installationId, createdBy: context.actorId, payload: { code: 'KHANG', fullName: 'Anh Khang' } });
+      const khangResult = await createEmployee(client, { installationId: config.installationId, createdBy: context.actorId, payload: { code: 'KHANG', fullName: 'Anh Khang', branchId: fixture.branchId } });
       assert.equal(longResult.ok, true, JSON.stringify(longResult));
       assert.equal(khangResult.ok, true, JSON.stringify(khangResult));
       assert.equal(longResult.policyAssignment, null);
@@ -346,7 +347,23 @@ test('Giao thủ công sửa SKU, Xuất kho và Hoàn thành đơn giữ nguồ
       assert.equal(longReport.summary.effectiveOrderCount, '1');
       assert.equal(khangReport.summary.effectiveOrderCount, '0');
       assert.deepEqual(combinedReport.summary.revenues, longReport.summary.revenues);
-      assert.deepEqual(longReport.employeeOptions.map((employee) => employee.id), [long]);
+      // The scoped warehouse includes Khang even without revenue. Long has no
+      // branch but remains selectable through his historical credited order.
+      const employeeOptions = new Set(longReport.employeeOptions.map((employee) => employee.id));
+      assert.ok(employeeOptions.has(long));
+      assert.ok(employeeOptions.has(khang));
+      assert.deepEqual(longReport.employeeOptions, khangReport.employeeOptions);
+      const other = await createEmployee(client, {
+        installationId: config.installationId, createdBy: context.actorId,
+        payload: { code: 'OUTSIDE-' + randomUUID().slice(0, 8), fullName: 'Nhân sự ngoài phạm vi' },
+      });
+      assert.equal(other.ok, true, JSON.stringify(other));
+      const scopedReport = await salesReport(client, context, filtersFor([khang]), [fixture.warehouseId]);
+      assert.ok(!scopedReport.employeeOptions.some((employee) => employee.id === other.employee.id));
+      const directoryReport = await salesReport(client, { ...context, permissions: ['core.employee.read'] }, filtersFor([khang]), [fixture.warehouseId]);
+      assert.ok(directoryReport.employeeOptions.some((employee) => employee.id === other.employee.id));
+      assert.equal(directoryReport.summary.effectiveOrderCount, '0');
+      assert.deepEqual(directoryReport.summary.revenues, khangReport.summary.revenues);
       const selection = normalizeSalesReportingExportSelection({ dimension: 'employees', format: 'csv', columns: ['name', 'revenue'] });
       const artifact = await createSalesReportingExport(client, { requestContext: context, filters: filtersFor([long]), warehouseIds: [fixture.warehouseId], selection });
       try {

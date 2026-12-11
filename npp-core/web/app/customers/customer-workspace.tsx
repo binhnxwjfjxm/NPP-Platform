@@ -11,6 +11,8 @@ import shellStyles from '../components/app-shell.module.css';
 import styles from '../organization/organization.module.css';
 import customerStyles from './customers.module.css';
 import VietnamAdministrativeFields from './vietnam-administrative-fields';
+import { EmployeePicker } from '../components/employee-picker';
+import { BulkCustomerAssignment, CUSTOMER_ASSIGNMENT_LIMIT } from './bulk-customer-assignment';
 import type { Customer, CustomerAddress, CustomerGroup } from '../../lib/customer-types';
 import { formatCompactNumber, matchTerm, normalizeSearch, toUpperCode } from '../../lib/organization-types';
 
@@ -171,6 +173,8 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
   const [statusFilter, setStatusFilter] = useState<FilterState>('all');
   const [groupFilter, setGroupFilter] = useState('all');
   const [employeeFilter, setEmployeeFilter] = useState('all');
+  const [selectedCustomerIds, setSelectedCustomerIds] = useState<string[]>([]);
+  const [bulkCustomers, setBulkCustomers] = useState<Customer[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(initialError);
   const [notice, setNotice] = useState<string | null>(null);
@@ -194,7 +198,7 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
       if (customer.responsible_employee_id) assignedEmployeeIds.add(customer.responsible_employee_id);
     }
     return employees
-      .filter((employee) => assignedEmployeeIds.has(employee.id))
+      .filter((employee) => employee.is_active || assignedEmployeeIds.has(employee.id))
       .map((employee) => ({ id: employee.id, label: `${employee.code} · ${employee.full_name}` }))
       .sort((left, right) => left.label.localeCompare(right.label, 'vi'));
   }, [customers, employees]);
@@ -225,6 +229,18 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
     })
     .sort((left, right) => left.code.localeCompare(right.code)), [customers, employeeFilter, groupFilter, normalizedSearch, statusFilter]);
 
+  const selectableVisible = visibleCustomers.filter((customer) => customer.is_active);
+  const selectedCustomers = customers.filter((customer) => customer.is_active && selectedCustomerIds.includes(customer.id));
+  const selectedVisibleCount = selectableVisible.filter((customer) => selectedCustomerIds.includes(customer.id)).length;
+  const visibleIds = selectableVisible.map((customer) => customer.id);
+  const allVisibleSelected = visibleIds.length > 0 && selectedVisibleCount === visibleIds.length;
+  const canSelectVisible = new Set([...selectedCustomers.map((customer) => customer.id), ...visibleIds]).size <= CUSTOMER_ASSIGNMENT_LIMIT;
+
+  function toggleVisibleSelection() {
+    if (allVisibleSelected) setSelectedCustomerIds((ids) => ids.filter((id) => !visibleIds.includes(id)));
+    else if (canSelectVisible) setSelectedCustomerIds((ids) => [...new Set([...ids, ...visibleIds])]);
+  }
+
   const counts = useMemo(() => {
     const active = customers.filter((customer) => customer.is_active).length;
     return { total: customers.length, active, inactive: customers.length - active };
@@ -243,6 +259,7 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
         requestJson<EmployeeOption[]>('/api/access/employees?limit=1000'),
       ]);
       setCustomers(nextCustomers);
+      setSelectedCustomerIds((ids) => ids.filter((id) => nextCustomers.some((customer) => customer.id === id && customer.is_active)));
       setGroups(nextGroups);
       setEmployees(nextEmployees);
       if (message) setNotice(message);
@@ -273,7 +290,7 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.key !== 'Escape' || busy !== null) return;
+      if (event.key !== 'Escape' || busy !== null || bulkCustomers) return;
       if (addressEditor) {
         setAddressEditor(null);
         return;
@@ -294,7 +311,7 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [addressCustomerId, addressEditor, busy, customerEditor, groupEditor, pendingCreatedCustomer]);
+  }, [addressCustomerId, addressEditor, busy, customerEditor, groupEditor, pendingCreatedCustomer, bulkCustomers]);
 
   async function handleFailure(failure: unknown, reload?: () => Promise<void>) {
     const nextError = failure instanceof UiRequestError ? failure : new UiRequestError('REQUEST_FAILED', failure instanceof Error ? failure.message : 'Yêu cầu không thành công');
@@ -669,15 +686,32 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
 
             <section className={styles.tableSection}>
               <div className={styles.panelHeader}><div><p className={styles.panelKicker}>Danh sách</p><h2>Khách hàng</h2></div><span className={styles.panelChip}>{visibleCustomers.length} khách hàng</span></div>
+              <div className={customerStyles.assignmentToolbar}>
+                <span>Đã chọn {selectedCustomers.length} khách hàng{selectedCustomers.length > selectedVisibleCount ? ` · ${selectedCustomers.length - selectedVisibleCount} ngoài bộ lọc` : ''}</span>
+                <button type="button" className={styles.secondaryButton} onClick={() => setSelectedCustomerIds([])} disabled={busy !== null || !selectedCustomers.length}>Bỏ chọn</button>
+                <button type="button" data-testid="customer-bulk-assign" className={styles.primaryButton}
+                  disabled={busy !== null || !selectedCustomers.length || !employees.some((employee) => employee.is_active)}
+                  onClick={() => setBulkCustomers(selectedCustomers)}>Phân công nhân viên</button>
+                {!canSelectVisible && !allVisibleSelected ? <small>Lọc danh sách để chọn tối đa {CUSTOMER_ASSIGNMENT_LIMIT} khách mỗi lần.</small> : null}
+              </div>
               <div className={styles.tableWrap}>
                 <table className={styles.table}>
-                  <thead><tr><BusinessTableSequenceHeader /><th>Mã / tên</th><th>Nhóm / phụ trách</th><th>Liên hệ</th><th>Thanh toán</th><th>Trạng thái</th><th>Hành động</th></tr></thead>
+                  <thead><tr>
+                    <th className={customerStyles.selectionCell}><input type="checkbox" aria-label="Chọn tất cả khách hàng đang hiển thị"
+                      checked={allVisibleSelected} disabled={busy !== null || !visibleIds.length || (!allVisibleSelected && !canSelectVisible)}
+                      onChange={toggleVisibleSelection} /></th>
+                    <BusinessTableSequenceHeader /><th>Mã / tên</th><th>Nhóm khách</th><th>Nhân viên phụ trách</th><th>Liên hệ</th><th>Thanh toán</th><th>Trạng thái</th><th>Hành động</th>
+                  </tr></thead>
                   <tbody>
                     {visibleCustomers.map((customer, rowIndex) => (
                       <tr key={customer.id} data-testid={`customer-row-${customer.code}`}>
+                        <td className={customerStyles.selectionCell}><input type="checkbox" aria-label={`Chọn khách hàng ${customer.code}`}
+                          checked={selectedCustomerIds.includes(customer.id)} disabled={busy !== null || !customer.is_active || (!selectedCustomerIds.includes(customer.id) && selectedCustomers.length >= CUSTOMER_ASSIGNMENT_LIMIT)}
+                          onChange={(event) => { const checked = event.currentTarget.checked; setSelectedCustomerIds((ids) => checked ? [...new Set([...ids, customer.id])] : ids.filter((id) => id !== customer.id)); }} /></td>
                         <BusinessTableSequenceCell rowIndex={rowIndex} />
                         <td><div className={styles.entityStack}><strong className={customerStyles.code}>{customer.code}</strong><span>{customer.name}</span><span>{customer.tax_code || 'Chưa có mã số thuế'}</span></div></td>
-                        <td><div className={styles.entityStack}><strong>{customer.group_name || 'Chưa phân nhóm'}</strong><span>{customer.responsible_employee_name || 'Chưa giao phụ trách'}</span></div></td>
+                        <td>{customer.group_name || 'Chưa phân nhóm'}</td>
+                        <td><strong>{customer.responsible_employee_name || 'Chưa phân công'}</strong></td>
                         <td><div className={styles.entityStack}><strong>{customer.phone || '—'}</strong><span>{customer.email || '—'}</span></div></td>
                         <td><div className={styles.entityStack}><strong>{money(customer.credit_limit)}</strong><span>Thời hạn thanh toán: {customer.payment_terms_days} ngày · Hạn mức tín dụng</span></div></td>
                         <td><span className={joinClasses(styles.statusPill, customer.is_active ? styles.toneSuccess : styles.toneDanger)}>{customer.is_active ? 'Đang hoạt động' : 'Không hoạt động'}</span></td>
@@ -688,7 +722,7 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
                         </td>
                       </tr>
                     ))}
-                    {visibleCustomers.length === 0 ? <tr><td colSpan={7} className={customerStyles.empty}>Không có khách hàng phù hợp.</td></tr> : null}
+                    {visibleCustomers.length === 0 ? <tr><td colSpan={9} className={customerStyles.empty}>Không có khách hàng phù hợp.</td></tr> : null}
                   </tbody>
                 </table>
               </div>
@@ -719,6 +753,11 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
           </section>
         )}
 
+        {bulkCustomers ? (
+          <BulkCustomerAssignment customers={bulkCustomers}
+            employees={employees.map((employee) => ({ id: employee.id, code: employee.code, name: employee.full_name, isActive: employee.is_active }))}
+            onClose={(reload) => { setBulkCustomers(null); if (reload) { setSelectedCustomerIds([]); void loadAll(); } }} />
+        ) : null}
         {customerEditor ? (
           <div className={styles.modalBackdrop} role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target && busy === null) closeCustomerEditor(); }}>
             <section className={joinClasses(styles.modal, customerStyles.modalWide)} role="dialog" aria-modal="true" aria-label="Biểu mẫu khách hàng">
@@ -734,7 +773,11 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
                   <label>Mã khách hàng<input data-testid="customer-code-input" value={customerDraft.code} onChange={(event) => { const next = event.currentTarget.value; setCustomerDraft((value) => ({ ...value, code: next })); }} disabled={customerEditor.mode === 'edit' || Boolean(pendingCreatedCustomer)} required /></label>
                   <label>Tên khách hàng<input data-testid="customer-name-input" value={customerDraft.name} onChange={(event) => { const next = event.currentTarget.value; setCustomerDraft((value) => ({ ...value, name: next })); }} disabled={Boolean(pendingCreatedCustomer)} required /></label>
                   <label>Nhóm khách hàng<select value={customerDraft.groupId} onChange={(event) => { const next = event.currentTarget.value; setCustomerDraft((value) => ({ ...value, groupId: next })); }} disabled={Boolean(pendingCreatedCustomer)}><option value="">Không phân nhóm</option>{groups.filter((group) => group.is_active || group.id === customerDraft.groupId).map((group) => <option key={group.id} value={group.id}>{group.code} · {group.name}</option>)}</select></label>
-                  <label>Nhân sự phụ trách<select value={customerDraft.responsibleEmployeeId} onChange={(event) => { const next = event.currentTarget.value; setCustomerDraft((value) => ({ ...value, responsibleEmployeeId: next })); }} disabled={Boolean(pendingCreatedCustomer)}><option value="">Chưa giao phụ trách</option>{employees.filter((employee) => employee.is_active || employee.id === customerDraft.responsibleEmployeeId).map((employee) => <option key={employee.id} value={employee.id}>{employee.code} · {employee.full_name}</option>)}</select></label>
+                  <EmployeePicker label="Nhân viên phụ trách" mode="single" inline emptyLabel="Chưa phân công"
+                    options={employees.filter((employee) => employee.is_active || employee.id === customerDraft.responsibleEmployeeId).map((employee) => ({ id: employee.id, code: employee.code, name: employee.full_name, isActive: employee.is_active }))}
+                    value={customerDraft.responsibleEmployeeId ? [customerDraft.responsibleEmployeeId] : []}
+                    disabled={busy !== null || Boolean(pendingCreatedCustomer)}
+                    onChange={(ids) => setCustomerDraft((value) => ({ ...value, responsibleEmployeeId: ids[0] ?? '' }))} />
                   <label>Điện thoại<input data-testid="customer-phone-input" value={customerDraft.phone} onChange={(event) => { const next = event.currentTarget.value; setCustomerDraft((value) => ({ ...value, phone: next })); }} disabled={Boolean(pendingCreatedCustomer)} /></label>
                   <label>Email<input data-testid="customer-email-input" type="email" value={customerDraft.email} onChange={(event) => { const next = event.currentTarget.value; setCustomerDraft((value) => ({ ...value, email: next })); }} disabled={Boolean(pendingCreatedCustomer)} /></label>
                   <label>Mã số thuế<input value={customerDraft.taxCode} onChange={(event) => { const next = event.currentTarget.value; setCustomerDraft((value) => ({ ...value, taxCode: next })); }} disabled={Boolean(pendingCreatedCustomer)} /></label>

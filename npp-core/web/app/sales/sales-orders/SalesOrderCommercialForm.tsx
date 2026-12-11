@@ -497,12 +497,14 @@ type ExistingCustomerPickerProps = {
   customers: Customer[];
   selectedCustomer: Customer | null;
   onSelect: (customerId: string) => void;
+  showCreditPreview?: boolean;
 };
 
 const ExistingCustomerPicker = memo(function ExistingCustomerPicker({
   customers,
   selectedCustomer,
   onSelect,
+  showCreditPreview = false,
 }: ExistingCustomerPickerProps) {
   const [search, setSearch] = useState('');
   const activeCustomers = useMemo(() => customers
@@ -551,6 +553,11 @@ const ExistingCustomerPicker = memo(function ExistingCustomerPicker({
         <div className={styles.walkInNotice} data-testid="sales-selected-customer">
           <strong>{selectedCustomer.name}</strong>
           <span>{selectedCustomer.code} · {selectedCustomer.phone || 'Không có số điện thoại'}</span>
+          {showCreditPreview ? <span data-testid="sales-employee-credit-preview">
+            {selectedCustomer.responsible_employee_id
+              ? `Dự kiến hưởng doanh số: ${selectedCustomer.responsible_employee_name || 'Nhân viên đã phân công'} (ghi nhận khi xác nhận đơn)`
+              : 'Chưa phân công khách hàng; ghi nhận theo nhân viên của người tạo đơn nếu có.'}
+          </span> : null}
         </div>
       ) : null}
     </label>
@@ -1783,6 +1790,7 @@ export default function SalesOrderCommercialForm(props: Props) {
                 customers={customerRows}
                 selectedCustomer={selectedCustomer}
                 onSelect={selectExistingCustomer}
+                showCreditPreview={(props.mode === 'create' || props.mode === 'draft') && (!version || version.sourceType === 'MANUAL')}
               />
             ) : (
               <div className={styles.walkInFields}>

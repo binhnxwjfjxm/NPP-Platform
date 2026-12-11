@@ -744,34 +744,20 @@
   }
 }
 
-.employeeFilter {
-  margin-top: 6px;
-  font-size: 0.78rem;
+ .employeeFilter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 12px;
+  margin: 6px 0;
   color: #334155;
 }
-.employeeFilter summary {
-  cursor: pointer;
-  padding: 7px 4px;
-  font-weight: 650;
+.employeeFilter > div { flex: 0 1 280px; width: min(100%, 280px); }
+.employeeFilter > small { color: #64748b; font-size: .72rem; padding-bottom: 8px; }
+.zeroEmployeeNotice { margin: 0; padding: 8px 10px; border: 1px solid #e2e8f0; border-radius: 8px; color: #475569; font-size: .8rem; }
+@media (max-width: 640px) {
+  .employeeFilter > div { flex-basis: 100%; width: 100%; }
+  .employeeFilter > small { padding-bottom: 0; }
 }
-.employeeFilterBody {
-  display: grid;
-  gap: 8px;
-  padding: 6px;
-}
-.employeeFilterBody > button { justify-self: start; }
-.employeeChoices {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
-  gap: 6px 12px;
-  max-height: 200px;
-  overflow-y: auto;
-}
-.employeeChoices label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 30px;
-  overflow-wrap: anywhere;
-}
-.employeeChoices input { flex: 0 0 auto; width: 17px; height: 17px; }
+
+

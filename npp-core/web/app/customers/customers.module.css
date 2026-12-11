@@ -222,3 +222,24 @@ strong.code + span + span {
   color: #8f2f22;
   font-size: 0.74rem;
 }
+.assignmentToolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 9px 12px; font-size: .8rem; color: #475569; border-top: 1px solid #e2e8f0; }
+.assignmentToolbar > span { margin-right: auto; }
+.assignmentToolbar > small { width: 100%; }
+.selectionCell { width: 38px; text-align: center; }
+.selectionCell input { width: 17px; height: 17px; vertical-align: middle; }
+.bulkDialog { box-sizing: border-box; width: min(580px, calc(100vw - 24px)); max-height: calc(100dvh - 32px); margin: auto; padding: 18px; border: 1px solid #cbd5e1; border-radius: 14px; background: #fff; color: #0f172a; overflow: auto; box-shadow: 0 16px 44px rgb(15 23 42 / 22%); }
+.bulkDialog::backdrop { background: rgb(15 23 42 / 48%); }
+.bulkHeader, .bulkActions { display: flex; align-items: center; gap: 10px; justify-content: space-between; }
+.bulkHeader h2 { font-size: 1.08rem; margin: 0; }
+.bulkHeader p { font-size: .8rem; color: #64748b; margin: 5px 0; }
+.bulkHelp { font-size: .8rem; color: #475569; margin: 12px 0; }
+.bulkError { font-size: .8rem; color: #b91c1c; overflow-wrap: anywhere; }
+.bulkPreviewList { margin: 12px 0; max-height: 240px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px; }
+.bulkPreviewList > div { display: grid; gap: 4px; padding: 8px 10px; font-size: .78rem; border-bottom: 1px solid #e2e8f0; overflow-wrap: anywhere; }
+.bulkPreviewList > div:last-child { border-bottom: 0; }
+.bulkPreviewList span, .bulkPreviewList small { color: #64748b; }
+.bulkActions { justify-content: flex-end; flex-wrap: wrap; }
+.bulkPrimary, .bulkSecondary { padding: 8px 12px; min-height: 34px; border-radius: 8px; font: inherit; font-size: .8rem; font-weight: 650; cursor: pointer; }
+.bulkPrimary { border: 1px solid #0f172a; background: #0f172a; color: white; }
+.bulkSecondary { border: 1px solid #cbd5e1; background: white; color: #334155; }
+.bulkPrimary:disabled, .bulkSecondary:disabled { opacity: .6; cursor: not-allowed; }
