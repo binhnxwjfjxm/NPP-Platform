@@ -1,4 +1,5 @@
 import { BUSINESS_TIMEZONE, mapRow, mapRows, reportingInternals } from './reporting-common.js';
+import { PERMISSIONS } from '../access/permissions.js';
 import {
   appendZeroProductRows,
   buildSalesClassificationOptions,
@@ -460,17 +461,35 @@ export async function salesReport(adapter, requestContext, filters, warehouseIds
           ORDER BY category.code NULLS LAST, brand.code NULLS LAST, product.code, variant.sku, variant.id`,
         [requestContext.installationId, filters.productGroupId, filters.brandId])
       : Promise.resolve({ rows: [] }),
-    // Keep choices independent of the chosen employee(s), but within the same
-    // authorized warehouse and current/comparison period.
-    boundedAdapter.query(`SELECT DISTINCT credit_employee.id, credit_employee.code, credit_employee.full_name AS name
-         FROM sales.sales_orders so
-         ${SALES_CREDIT_EMPLOYEE_JOINS}
-        WHERE so.installation_id = $1 AND so.warehouse_id = ANY($2::uuid[])
-          AND so.confirmed_at >= $3::timestamptz AND so.confirmed_at < $4::timestamptz
-          AND ($5::uuid IS NULL OR so.warehouse_id = $5::uuid)
-          AND credit_employee.id IS NOT NULL
-        ORDER BY credit_employee.code, credit_employee.id`,
-      [requestContext.installationId, warehouseIds, previous.fromInstant, filters.toExclusiveInstant, filters.warehouseId]),
+    // Directory choices do not depend on having a sale. Historical employees
+    // remain selectable when credited to orders within the authorized period.
+    // Directory permission already exposes installation-wide employee metadata;
+    // otherwise a scoped viewer only receives active staff in authorized branches.
+    boundedAdapter.query(`SELECT employee.id, employee.code, employee.full_name AS name, employee.is_active
+         FROM shared.employees employee
+        WHERE employee.installation_id = $1
+          AND (
+            (employee.is_active AND (
+              $6::boolean OR EXISTS (
+                SELECT 1 FROM shared.warehouses warehouse
+                WHERE warehouse.installation_id = employee.installation_id
+                  AND warehouse.id = ANY($2::uuid[])
+                  AND warehouse.branch_id = employee.branch_id
+              )
+            ))
+            OR employee.id IN (
+              SELECT DISTINCT credit_employee.id
+                FROM sales.sales_orders so
+                ${SALES_CREDIT_EMPLOYEE_JOINS}
+               WHERE so.installation_id = $1 AND so.warehouse_id = ANY($2::uuid[])
+                 AND so.confirmed_at >= $3::timestamptz AND so.confirmed_at < $4::timestamptz
+                 AND ($5::uuid IS NULL OR so.warehouse_id = $5::uuid)
+                 AND credit_employee.id IS NOT NULL
+            )
+          )
+        ORDER BY employee.code, employee.id`,
+      [requestContext.installationId, warehouseIds, previous.fromInstant, filters.toExclusiveInstant, filters.warehouseId,
+        requestContext.scopeAuthority === 'COMPANY' || (requestContext.permissions ?? []).includes(PERMISSIONS.coreEmployeeRead)]),
   ]);
 
   const allFacts = mapRows(factResult.rows);

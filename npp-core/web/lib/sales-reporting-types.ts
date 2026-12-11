@@ -102,7 +102,7 @@ export type SalesReportingDashboard = Readonly<{
   timezone: 'Asia/Ho_Chi_Minh';
   filters: SalesReportingFilters;
   scopeWarehouses: readonly SalesScopeWarehouse[];
-  employeeOptions?: readonly SalesClassificationOption[];
+  employeeOptions?: readonly (SalesClassificationOption & Readonly<{ isActive?: boolean }>)[];
   basis: Readonly<{
     date: string;
     revenue: string;

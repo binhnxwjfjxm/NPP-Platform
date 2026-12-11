@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { AppShell } from './app-shell';
 import { SalesReportingExportDialog } from './sales-reporting-export-dialog';
+import { EmployeePicker } from './employee-picker';
 import {
   BusinessTableSequenceCell,
   BusinessTableSequenceHeader,
@@ -400,7 +401,7 @@ export function SalesReportingWorkspace() {
   const employeeChoices = [
     ...employeeOptions,
     ...draft.employeeIds.filter((id) => !employeeOptions.some((employee) => employee.id === id))
-      .map((id) => ({ id, code: null, name: 'Nhân viên đã chọn không phát sinh trong kỳ' })),
+      .map((id) => ({ id, code: null, name: 'Nhân viên đã chọn không còn trong phạm vi danh sách' })),
   ];
   const totals = report?.breakdownTotals[activeDimension] ?? [];
   const filteredRows = useMemo(() => {
@@ -591,29 +592,13 @@ export function SalesReportingWorkspace() {
               <button type="submit" className={styles.primaryButton} disabled={busy}>{busy ? 'Đang cập nhật…' : 'Áp dụng'}</button>
             </div>
           </div>
-          <details className={styles.employeeFilter}>
-            <summary>Nhân viên bán hàng · {draft.employeeIds.length ? `Đã chọn ${draft.employeeIds.length}` : 'Tất cả'}</summary>
-            <div className={styles.employeeFilterBody}>
-              <button type="button" className={styles.secondaryButton} disabled={busy || !draft.employeeIds.length}
-                onClick={() => setDraft((current) => ({ ...current, employeeIds: [] }))}>Bỏ chọn tất cả</button>
-              <div className={styles.employeeChoices} role="group" aria-label="Lọc theo nhân viên hưởng doanh số">
-                {employeeChoices.map((employee) => (
-                  <label key={employee.id}>
-                    <input type="checkbox" checked={draft.employeeIds.includes(employee.id)}
-                      disabled={busy || (draft.employeeIds.length >= 50 && !draft.employeeIds.includes(employee.id))}
-                      onChange={(event) => {
-                        const checked = event.target.checked;
-                        setDraft((current) => ({ ...current, employeeIds: checked
-                          ? [...current.employeeIds, employee.id] : current.employeeIds.filter((id) => id !== employee.id) }));
-                      }} />
-                    {[employee.code, employee.name].filter(Boolean).join(' — ')}
-                  </label>
-                ))}
-                {!employeeChoices.length ? <span>Chưa có nhân viên phát sinh doanh số trong kỳ.</span> : null}
-              </div>
-              <small>Chọn tối đa 50 nhân viên rồi bấm Áp dụng. Báo cáo và file xuất dùng cùng bộ lọc.</small>
-            </div>
-          </details>
+          <div className={styles.employeeFilter}>
+            <EmployeePicker label="Nhân viên bán hàng" mode="multiple"
+              options={employeeChoices} value={draft.employeeIds} emptyLabel="Tất cả nhân viên"
+              disabled={busy} maxSelected={50} testId="sales-employee-filter"
+              onChange={(employeeIds) => setDraft((current) => ({ ...current, employeeIds }))} />
+            <small>Chọn nhân viên rồi bấm Áp dụng. Báo cáo và file xuất dùng cùng bộ lọc.</small>
+          </div>
           <div className={styles.filterFooter}>
             <span>{periodDescription}{applied.employeeIds.length ? ` · ${applied.employeeIds.length} nhân viên` : ''}</span>
             <button type="button" onClick={saveView}>Lưu chế độ xem</button>
@@ -626,6 +611,9 @@ export function SalesReportingWorkspace() {
 
         {report ? (
           <>
+            {applied.employeeIds.length > 0 && report.summary.effectiveOrderCount === '0' ? (
+              <p className={styles.zeroEmployeeNotice} role="status">Nhân viên đã chọn chưa có đơn đã chốt trong kỳ và kho đang xem.</p>
+            ) : null}
             <section className={styles.summaryGrid} aria-label="Tổng hợp bán hàng">
               <article className={styles.revenueCard}>
                 <span className={styles.cardLabel}>Doanh thu</span>
