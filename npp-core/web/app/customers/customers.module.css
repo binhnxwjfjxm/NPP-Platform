@@ -139,20 +139,29 @@
 }
 
 strong.code {
-  order: 2;
   color: #776e68;
   font-size: 0.72rem;
 }
 
-strong.code + span {
-  order: 1;
-  color: #302a26;
+.profileLink {
+  width: fit-content;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--hp-primary-strong, #213f7d);
   font-size: 0.84rem;
   font-weight: 750;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
-strong.code + span + span {
-  order: 3;
+.profileLink:hover {
+  color: var(--hp-primary, #2563eb);
+}
+
+.profileLink:focus-visible {
+  outline: 2px solid var(--hp-primary, #2563eb);
+  outline-offset: 2px;
+  border-radius: 2px;
 }
 
 .modalWide {

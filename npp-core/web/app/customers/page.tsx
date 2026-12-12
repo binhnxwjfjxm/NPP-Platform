@@ -1,6 +1,5 @@
 import CustomerWorkspace from './customer-workspace';
 import CustomerBulkTabsLauncher from './customer-bulk-tabs-launcher';
-import CustomerDetailLinkLayer from './customer-detail-link-layer';
 import type { Customer, CustomerGroup } from '../../lib/customer-types';
 import { listVietnamProvinces } from '../../lib/vietnam-administrative-data';
 import {
@@ -36,7 +35,6 @@ export default async function CustomersPage() {
         initialProvinces={initialProvinces}
         initialError={initialError}
       />
-      <CustomerDetailLinkLayer customers={initialCustomers} />
       <CustomerBulkTabsLauncher />
     </>
   );
