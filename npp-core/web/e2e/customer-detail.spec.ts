@@ -18,12 +18,29 @@ test.describe('Chi tiết khách hàng', () => {
     await page.getByTestId('customer-create-address-line1-input').fill(`10 Đường ${suffix}`);
     await dialog.getByRole('button', { name: 'Lưu khách hàng và địa chỉ' }).click();
 
-    await page.reload();
+    // The newly created customer must be navigable without a page reload.
+    await expect(dialog).toBeHidden();
     await page.getByTestId('customers-search-input').fill(customerCode);
     const row = page.getByTestId(`customer-row-${customerCode}`);
     await expect(row).toBeVisible();
-    const detailLink = page.getByTestId(`customer-detail-${customerCode}`);
-    await expect(detailLink).toBeAttached();
+    const detailLink = row.getByRole('link', { name: customerName, exact: true });
+    await expect(detailLink).toBeVisible();
+    await expect(detailLink).toHaveAttribute('data-testid', `customer-detail-${customerCode}`);
+    await expect(detailLink).toHaveAttribute('href', /^\/customers\/[0-9a-f-]+$/i);
+
+    // Bulk selection must not interfere with navigation.
+    const selection = row.getByRole('checkbox', { name: `Chọn khách hàng ${customerCode}` });
+    await selection.check();
+    await expect(selection).toBeChecked();
+    await expect(page.getByText('Đã chọn 1 khách hàng', { exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/\/customers$/);
+    await selection.uncheck();
+
+    // Re-filter and navigate by the actual visible customer name.
+    await page.getByTestId('customers-search-input').fill('NO-MATCH-' + suffix);
+    await expect(row).toHaveCount(0);
+    await page.getByTestId('customers-search-input').fill(customerCode);
+    await expect(detailLink).toBeVisible();
     await detailLink.click();
 
     await expect(page).toHaveURL(/\/customers\/[0-9a-f-]+/i);
@@ -65,8 +82,19 @@ test.describe('Chi tiết khách hàng', () => {
     await expect(detail.getByText('Địa chỉ chính')).toBeVisible();
     await expect(detail.getByText(new RegExp(`10 Đường ${suffix}`))).toBeVisible();
 
-    await detail.getByRole('link', { name: 'Sửa thông tin', exact: true }).first().click();
-    await expect(page).toHaveURL(/\/customers/);
-    await expect(page.getByRole('dialog', { name: 'Biểu mẫu khách hàng' })).toBeVisible();
+    await detail.getByRole('link', { name: 'Quản lý địa chỉ', exact: true }).click();
+    await expect(page).toHaveURL(/\/customers$/);
+    const addressDialog = page.getByRole('dialog', { name: 'Quản lý địa chỉ khách hàng' });
+    await expect(addressDialog).toBeVisible();
+    await expect(addressDialog.getByRole('heading', { name: `Địa chỉ · ${customerName}` })).toBeVisible();
+    await addressDialog.getByRole('button', { name: 'Đóng', exact: true }).click();
+
+    await page.getByTestId('customers-search-input').fill(customerCode);
+    await page.getByTestId(`customer-row-${customerCode}`).getByRole('link', { name: customerName, exact: true }).click();
+    await page.getByTestId('customer-detail-page').getByRole('link', { name: 'Sửa thông tin', exact: true }).first().click();
+    await expect(page).toHaveURL(/\/customers$/);
+    const editDialog = page.getByRole('dialog', { name: 'Biểu mẫu khách hàng' });
+    await expect(editDialog).toBeVisible();
+    await expect(editDialog.getByTestId('customer-name-input')).toHaveValue(customerName);
   });
 });
