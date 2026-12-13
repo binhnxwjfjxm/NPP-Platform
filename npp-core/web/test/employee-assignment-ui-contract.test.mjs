@@ -38,3 +38,13 @@ test('Lập đơn chỉ hiển thị dự kiến cho đơn mới hoặc nháp ma
   assert.match(form, /ghi nhận khi xác nhận đơn/);
   assert.match(form, /selectedCustomer\.responsible_employee_name/);
 });
+
+test('Tên khách là link hồ sơ trực tiếp, độc lập thứ tự cột và phân công', () => {
+  const customer = read('app/customers/customer-workspace.tsx');
+  const page = read('app/customers/page.tsx');
+  assert.match(customer, /<Link\s+href=\{\x60\/customers\/\$\{customer\.id\}\x60\}[\s\S]*?data-testid=\{\x60customer-detail-\$\{customer\.code\}\x60\}\s*>\{customer\.name\}<\/Link>/);
+  assert.match(customer, /customers\.find\(\(item\) => item\.id === customerId\)/);
+  assert.match(customer, /if \(editId\) openCustomerEdit\(customer\);\s*else void openAddresses\(customer\);/);
+  assert.doesNotMatch(customer, /td:nth-child|createPortal|MutationObserver/);
+  assert.doesNotMatch(page, /CustomerDetailLinkLayer|customer-detail-link-layer/);
+});

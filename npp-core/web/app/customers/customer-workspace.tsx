@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell } from '../components/app-shell';
 import { CustomerListExportActions } from '../components/lot4-export-actions';
 import {
@@ -270,7 +271,7 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
     }
   }
 
-  async function loadAddresses(customerId: string) {
+  const loadAddresses = useCallback(async (customerId: string) => {
     setBusy('addresses');
     setError(null);
     try {
@@ -280,7 +281,7 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
     } finally {
       setBusy(null);
     }
-  }
+  }, []);
 
   useEffect(() => {
     void requestJson<EmployeeOption[]>('/api/access/employees?limit=1000')
@@ -345,7 +346,7 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
     }
   }
 
-  function openCustomerEdit(customer: Customer) {
+  const openCustomerEdit = useCallback((customer: Customer) => {
     setPendingCreatedCustomer(null);
     setCustomerDraft({
       code: customer.code,
@@ -360,7 +361,7 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
       notes: customer.notes ?? '',
     });
     setCustomerEditor({ mode: 'edit', id: customer.id });
-  }
+  }, []);
 
   async function submitCustomer(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -515,12 +516,28 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
     }
   }
 
-  async function openAddresses(customer: Customer) {
+  const openAddresses = useCallback(async (customer: Customer) => {
     setAddressCustomerId(customer.id);
     setAddressEditor(null);
     setAddressDraft(emptyAddressDraft());
     await loadAddresses(customer.id);
-  }
+  }, [loadAddresses]);
+
+  // Keep profile action deep links tied to the current customer state, not table positions.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const editId = url.searchParams.get('edit');
+    const addressesId = url.searchParams.get('addresses');
+    const customerId = editId || addressesId;
+    if (!customerId) return;
+    const customer = customers.find((item) => item.id === customerId);
+    if (!customer) return;
+
+    url.searchParams.delete(editId ? 'edit' : 'addresses');
+    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    if (editId) openCustomerEdit(customer);
+    else void openAddresses(customer);
+  }, [customers, openCustomerEdit, openAddresses]);
 
   function openAddressCreate() {
     setAddressDraft(emptyAddressDraft());
@@ -709,7 +726,18 @@ export default function CustomerWorkspace({ initialCustomers, initialGroups, ini
                           checked={selectedCustomerIds.includes(customer.id)} disabled={busy !== null || !customer.is_active || (!selectedCustomerIds.includes(customer.id) && selectedCustomers.length >= CUSTOMER_ASSIGNMENT_LIMIT)}
                           onChange={(event) => { const checked = event.currentTarget.checked; setSelectedCustomerIds((ids) => checked ? [...new Set([...ids, customer.id])] : ids.filter((id) => id !== customer.id)); }} /></td>
                         <BusinessTableSequenceCell rowIndex={rowIndex} />
-                        <td><div className={styles.entityStack}><strong className={customerStyles.code}>{customer.code}</strong><span>{customer.name}</span><span>{customer.tax_code || 'Chưa có mã số thuế'}</span></div></td>
+                        <td>
+                          <div className={styles.entityStack}>
+                            <Link
+                              href={`/customers/${customer.id}`}
+                              prefetch={false}
+                              className={customerStyles.profileLink}
+                              data-testid={`customer-detail-${customer.code}`}
+                            >{customer.name}</Link>
+                            <strong className={customerStyles.code}>{customer.code}</strong>
+                            <span>{customer.tax_code || 'Chưa có mã số thuế'}</span>
+                          </div>
+                        </td>
                         <td>{customer.group_name || 'Chưa phân nhóm'}</td>
                         <td><strong>{customer.responsible_employee_name || 'Chưa phân công'}</strong></td>
                         <td><div className={styles.entityStack}><strong>{customer.phone || '—'}</strong><span>{customer.email || '—'}</span></div></td>

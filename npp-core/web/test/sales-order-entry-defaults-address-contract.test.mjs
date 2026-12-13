@@ -104,6 +104,9 @@ test('customer table visual hierarchy places customer name before customer code 
   assert.match(workspace, /data-testid="customers-status-filter"/);
   assert.match(workspace, /data-testid="customers-group-filter"/);
   assert.match(workspace, /data-testid="customers-employee-filter"/);
-  assert.match(css, /strong\.code\s*\{[\s\S]*order:\s*2/);
-  assert.match(css, /strong\.code \+ span\s*\{[\s\S]*order:\s*1/);
+  // The name is first in DOM order, so layout and keyboard navigation agree.
+  assert.match(workspace, /<Link\b[^>]*className=\{customerStyles\.profileLink\}[^>]*>\{customer\.name\}<\/Link>\s*<strong className=\{customerStyles\.code\}>\{customer\.code\}<\/strong>/);
+  assert.match(css, /\.profileLink\s*\{[^}]*font-weight:\s*750[^}]*\}/);
+  assert.match(css, /strong\.code\s*\{[^}]*font-size:\s*0\.72rem[^}]*\}/);
+  assert.doesNotMatch(css, /strong\.code(?: \+ span)?\s*\{[^}]*\border\s*:/);
 });
